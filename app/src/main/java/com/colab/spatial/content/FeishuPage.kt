@@ -24,6 +24,8 @@ fun FeishuPage() {
     var notice by remember { mutableStateOf("") }
     val settings = FeishuSettings(webhook.trim(), groupLink.trim().ifBlank { saved.docOrMeetingUrl })
     val validLink = FeishuBridge.isWebLink(settings.docOrMeetingUrl)
+    val deliveryDenied = store.lock(TeamAction.DELIVER)
+        ?: if (!store.canDeliver) "🔒 请先连接云端核验管理员身份" else null
     val canSend = validLink && FeishuBridge.isWebhook(webhook)
     val latestReceipts = state.receipts.distinctBy { it.key }.associateBy { it.key }
 
@@ -44,15 +46,25 @@ fun FeishuPage() {
                 notice = FeishuBridge.openExternalBrowser(context, settings.docOrMeetingUrl)
             }
         }
+        ActionRow {
+            WorkspaceAction("☁️ 登录华为云", secondary = true) {
+                notice = FeishuBridge.openExternalBrowser(context, "https://console.huaweicloud.com/")
+            }
+            WorkspaceAction("🌐 网页协作端", enabled = store.teamSettings.configured, secondary = true) {
+                val team = store.teamSettings
+                notice = FeishuBridge.openExternalBrowser(context, "${team.serverUrl}/?room=${team.roomId}")
+            }
+        }
+        if (deliveryDenied != null) Caption(deliveryDenied)
         if (notice.isNotBlank()) Caption(notice)
         WorkspaceTabs(listOf("待发送", "回执"), tab) { tab = it }
         if (store.persistenceMessage.contains("失败")) Caption(store.persistenceMessage)
         ScrollBody(Modifier.weight(1f)) {
             if (tab == 0) {
-                WorkspaceAction(if (configuring) "收起交付设置" else "交付设置", secondary = true) {
+                WorkspaceAction(if (configuring) "收起交付设置" else "交付设置", secondary = true, denied = store.lock(TeamAction.DELIVER)) {
                     configuring = !configuring
                 }
-                if (configuring) {
+                if (configuring && store.can(TeamAction.DELIVER)) {
                     WorkspaceCard {
                         EditField("群机器人 Webhook", webhook, 2048, secret = true) { webhook = it }
                         EditField("飞书群或记录链接", groupLink, 2048) { groupLink = it }
@@ -79,7 +91,7 @@ fun FeishuPage() {
                         val first = latestReceipts[state.deliveryKey(node)]
                         ActionRow {
                             WorkspaceAction(if (first?.status == DeliveryStatus.FAILED) "重试发送" else "推送到飞书群",
-                                enabled = canSend, icon = "check.svg") {
+                                enabled = canSend, icon = "check.svg", denied = deliveryDenied) {
                                 FeishuBridge.saveSettings(context, settings)
                                 store.deliver(node.id, settings)
                                 if (store.state.receipts.firstOrNull { it.key == state.deliveryKey(node) } != first) tab = 1
@@ -116,8 +128,8 @@ fun FeishuPage() {
                         if (current && receipt.status == DeliveryStatus.UNKNOWN) {
                             Caption("请先核对群内是否已有该交付编号。")
                             ActionRow {
-                                WorkspaceAction("群内已收到", secondary = true) { store.resolveDelivery(receipt.key, true) }
-                                WorkspaceAction("核实未收到，允许重试", secondary = true) { store.resolveDelivery(receipt.key, false) }
+                                WorkspaceAction("群内已收到", secondary = true, denied = store.lock(TeamAction.DELIVER)) { store.resolveDelivery(receipt.key, true) }
+                                WorkspaceAction("核实未收到，允许重试", secondary = true, denied = store.lock(TeamAction.DELIVER)) { store.resolveDelivery(receipt.key, false) }
                             }
                         }
                     }

@@ -20,7 +20,8 @@ data class WorkspaceNode(
     val completed: Boolean = false,
     val contentRevision: Int = 0,
     val dueDate: String = "",
-    val note: String = ""
+    val note: String = "",
+    val createdBy: String? = null
 )
 
 data class WorkspaceArtifact(
@@ -58,14 +59,14 @@ object WorkspaceOperations {
         if (state.nodes.any { it.id == id }) state.copy(selectedId = id) else state
 
     fun addIdea(state: WorkspaceState, id: String, title: String, body: String,
-        sourceId: String? = state.selectedId, author: String = "我"): WorkspaceState {
+        sourceId: String? = state.selectedId, author: String = "我", createdBy: String? = null): WorkspaceState {
         if (title.isBlank() || state.nodes.any { it.id == id }) return state
         val freePosition = freePosition(state.nodes.filter { !it.pending && it.kind != NodeKind.DECISION && it.kind != NodeKind.TASK })
         val node = WorkspaceNode(
             id = id, kind = NodeKind.IDEA, title = title.trim().take(120),
             body = body.trim().take(12000), author = author, x = freePosition.first,
             y = freePosition.second, parentId = sourceId?.takeIf { source -> state.nodes.any { it.id == source } },
-            contentRevision = state.revision + 1
+            contentRevision = state.revision + 1, createdBy = createdBy
         )
         return changed(state.copy(nodes = state.nodes + node, selectedId = id), "新增观点：${node.title}")
     }
@@ -83,10 +84,10 @@ object WorkspaceOperations {
         return changed(state.copy(nodes = state.nodes.map { if (it.id == id) edited.copy(contentRevision = state.revision + 1) else it }), "编辑节点：${edited.title}")
     }
 
-    fun comment(state: WorkspaceState, nodeId: String, id: String, text: String, now: Long): WorkspaceState {
+    fun comment(state: WorkspaceState, nodeId: String, id: String, text: String, now: Long, author: String = "我"): WorkspaceState {
         if (text.isBlank()) return state
         val node = state.nodes.firstOrNull { it.id == nodeId } ?: return state
-        val comment = NodeComment(id, "我", text.trim().take(4000), now)
+        val comment = NodeComment(id, author, text.trim().take(4000), now)
         return changed(
             state.copy(nodes = state.nodes.map { if (it.id == nodeId) it.copy(comments = it.comments + comment) else it }),
             "补充讨论：${node.title}"

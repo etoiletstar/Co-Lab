@@ -32,7 +32,7 @@ private val haloGreen = Color(0xFF43CF7C) // design-style: fixed-figma-color bra
 /**
  * Login/welcome frame (Web 1920 16) with a launch animation on the mascot artwork:
  * spring pop-in with a shockwave ring, breathing glow, floating bob, three comets orbiting the pair,
- * then the title and the button rise in one after another. There is no account backend, so the button just enters the app.
+ * then the title and entry button rise in one after another.
  */
 @Composable
 fun WelcomeScreen(onEnter: () -> Unit) {
@@ -114,7 +114,7 @@ fun WelcomeScreen(onEnter: () -> Unit) {
         alpha = button.value.coerceIn(0f, 1f)
         val s = 0.85f + 0.15f * min(button.value, 1f)
         scaleX = s; scaleY = s
-    }.glass(31, material = true).clickable(onClick = onEnter).testTag("登录/注册"), contentAlignment = Alignment.Center) {
-        DText("登录/注册", 18, bold = true)
+    }.glass(31, material = true).clickable(onClick = onEnter).testTag("开始使用"), contentAlignment = Alignment.Center) {
+        DText("开始使用", 18, bold = true)
     }
 }

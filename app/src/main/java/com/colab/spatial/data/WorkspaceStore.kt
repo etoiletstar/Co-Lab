@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import java.util.UUID
 
 interface WorkspaceRepository {
@@ -24,7 +25,9 @@ class WorkspaceStore(
     private val scope: CoroutineScope? = null,
     private val now: () -> Long = System::currentTimeMillis,
     private val sendCard: suspend (FeishuSettings, WorkspaceNode, String) -> FeishuPushResult = FeishuBridge::deliverCard,
-    private val waitForInspection: suspend (Long) -> Unit = { delay(it) }
+    private val waitForInspection: suspend (Long) -> Unit = { delay(it) },
+    private val teamStorage: TeamStorage? = null,
+    private val teamRemote: TeamRemote = RemoteSyncClient()
 ) {
     var persistenceMessage by mutableStateOf("已保存在本机 · 单人模式")
         private set
@@ -50,7 +53,329 @@ class WorkspaceStore(
     var returnRequest by mutableStateOf(0)
         private set
 
+    var teamSettings by mutableStateOf(teamStorage?.loadSettings() ?: TeamSettings())
+        private set
+    val teamRole: TeamRole get() = teamSettings.role
+    var teamStatus by mutableStateOf<TeamSyncStatus>(TeamSyncStatus.Local)
+        private set
+    var authBusy by mutableStateOf(false)
+        private set
+    var pendingTeamSession by mutableStateOf<TeamSettings?>(null)
+        private set
+    private var createRequestId: String? = null
+    var authMessage by mutableStateOf("")
+        private set
+    var permissionMessage by mutableStateOf("")
+        private set
+    private var anchor = state.sharedSnapshot()
+    private var acceptedRevision: Int? = null
+    private var syncJob: Job? = null
+    private var syncActive = false
+    private var rejectedAt: Int? = null
+    private var trackedDeliveries = 0
+    private val syncSignal = Channel<Unit>(Channel.CONFLATED)
+    private var generation = 0
+
+    fun can(action: TeamAction, node: WorkspaceNode? = null): Boolean = when (teamRole) {
+        TeamRole.OWNER -> true
+        TeamRole.EDITOR -> when (action) {
+            TeamAction.CREATE, TeamAction.EVIDENCE, TeamAction.PIN -> true
+            TeamAction.EDIT, TeamAction.DELETE -> node != null && !node.pending && node.kind != NodeKind.DECISION &&
+                (node.createdBy ?: node.author) == teamSettings.actorName
+            else -> false
+        }
+        TeamRole.VIEWER -> false
+    }
+
+    val canDeliver: Boolean get() = can(TeamAction.DELIVER) && (!teamSettings.configured || teamStatus is TeamSyncStatus.Connected)
+
+    fun denial(action: TeamAction): String = "🔒 权限不足：" + when {
+        teamRole == TeamRole.VIEWER -> "访客仅可浏览和补充讨论"
+        else -> action.denial
+    }
+
+    fun requirePermission(action: TeamAction, node: WorkspaceNode? = null): Boolean {
+        if (can(action, node)) {
+            permissionMessage = ""
+            return true
+        }
+        permissionMessage = denial(action)
+        return false
+    }
+
+    fun switchRole(role: TeamRole) {
+        if (role == teamRole || teamSettings.accountName.isNotBlank() || authBusy) return
+        val next = teamSettings.copy(role = role, actorName = role.actor, token = "")
+        configureTeam(next.copy(token = teamStorage?.tokenFor(next).orEmpty()))
+    }
+
+    fun signIn(server: String, username: String, password: String) = authenticate(server, username, password, null)
+
+    fun registerAccount(server: String, username: String, password: String, inviteCode: String = "") =
+        authenticate(server, username, password, inviteCode.trim())
+
+    private fun authenticate(server: String, username: String, password: String, inviteCode: String?) {
+        val url = server.trim().trimEnd('/')
+        val account = username.trim().lowercase()
+        if (authBusy || pendingTeamSession != null || teamSettings.accountName.isNotBlank()) return
+        authMessage = ""
+        if (!TeamSettings.validLoginServer(url)) {
+            authMessage = "请输入 HTTPS 服务器地址。本机调试可使用 localhost。"
+            return
+        }
+        if (!account.matches(Regex("[a-z0-9_.-]{1,64}")) || password.isEmpty() || password.length > 128) {
+            authMessage = "请输入有效的账号和密码。"
+            return
+        }
+        if (inviteCode != null && (account.length < 3 || password.length < 12)) {
+            authMessage = "注册需要至少 3 位账号和 12 位密码。"
+            return
+        }
+        val appScope = scope ?: return
+        authBusy = true
+        appScope.launch {
+            try {
+                pendingTeamSession = if (inviteCode == null) teamRemote.login(url, account, password)
+                else teamRemote.register(url, account, password, inviteCode)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (rejected: SyncRejected) {
+                authMessage = rejected.message.orEmpty()
+            } catch (_: Exception) {
+                authMessage = "无法连接账号服务，请检查服务器地址和网络后重试。"
+            } finally {
+                authBusy = false
+            }
+        }
+    }
+
+    fun joinRoom(roomCode: String) = enterRoom(roomCode.trim())
+
+    fun createRoom() = enterRoom(null)
+
+    private fun enterRoom(room: String?) {
+        val session = pendingTeamSession ?: teamSettings.takeIf { it.accountName.isNotBlank() } ?: return
+        if (authBusy) return
+        authMessage = ""
+        if (room != null && !TeamSettings.validRoom(room)) {
+            authMessage = "请输入有效的房间号，可使用字母、数字、短横线和下划线。"
+            return
+        }
+        val appScope = scope ?: return
+        authBusy = true
+        appScope.launch {
+            try {
+                val admission = if (room == null) {
+                    val requestId = createRequestId ?: UUID.randomUUID().toString().also { createRequestId = it }
+                    teamRemote.createRoom(session, requestId)
+                } else teamRemote.joinRoom(session, room)
+                if (!applyTeamSettings(admission.settings, admission.cloud)) {
+                    authMessage = permissionMessage.ifBlank { "本机缓存保存失败，请重试。" }
+                } else {
+                    pendingTeamSession = null
+                    createRequestId = null
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (rejected: SyncRejected) {
+                authMessage = rejected.message.orEmpty()
+            } catch (_: Exception) {
+                authMessage = "无法${if (room == null) "创建" else "加入"}房间，请检查网络后重试。"
+            } finally {
+                authBusy = false
+            }
+        }
+    }
+
+    fun signOut(): Boolean {
+        val pending = pendingTeamSession
+        val session = pending ?: teamSettings
+        if (session.accountName.isBlank() || authBusy) return false
+        if (pending == null && !applyTeamSettings(TeamSettings(roomId = session.roomId))) {
+            authMessage = permissionMessage.ifBlank { "本机缓存保存失败，请重试。" }
+            return false
+        }
+        pendingTeamSession = null
+        createRequestId = null
+        if (pending == null) teamStorage?.clearSession(session)
+        authMessage = ""
+        scope?.launch {
+            try {
+                teamRemote.logout(session)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Local sign-out is complete. An unreachable session expires on the server.
+            }
+        }
+        return true
+    }
+
+    fun configureTeam(settings: TeamSettings): Boolean =
+        !authBusy && teamSettings.accountName.isBlank() && settings.accountName.isBlank() && applyTeamSettings(settings)
+
+    private fun applyTeamSettings(settings: TeamSettings, checkedRoom: CloudSnapshot? = null): Boolean {
+        val next = settings.copy(serverUrl = settings.serverUrl.trim().trimEnd('/'), roomId = settings.roomId.trim(),
+            actorName = settings.actorName.trim(), token = settings.token.trim())
+        if ((next.configured && !TeamSettings.validServer(next.serverUrl)) || !TeamSettings.validRoom(next.roomId) ||
+            next.actorName.isBlank() || next.actorName.length > 80 || next.token.any { it.isISOControl() }) return false
+        if (next == teamSettings) {
+            syncNow()
+            return true
+        }
+        if (trackedDeliveries > 0) {
+            permissionMessage = "飞书交付处理中，请在回执更新后切换身份或房间。"
+            return false
+        }
+        val previous = teamSettings
+        val original = state
+        val oldRoomState = anchor.takeIf {
+            acceptedRevision != null && previous.roomKey == next.roomKey && previous.token.isBlank() && next.token.isBlank()
+        }
+        if (previous.configured && !persistCurrent()) return false
+        syncJob?.cancel()
+        generation++
+        syncActive = false
+        teamSettings = next
+        teamStorage?.saveSettings(next)
+        if (previous.profile != next.profile) {
+            history = emptyList()
+            val local = if (!previous.configured) original else loadLocal()
+            if (next.configured) loadCloud(oldRoomState ?: local, original.takeIf { previous.roomKey == next.roomKey })
+            else {
+                state = local
+                anchor = state.sharedSnapshot()
+                acceptedRevision = null
+            }
+        }
+        if (checkedRoom != null && acceptedRevision == null) {
+            anchor = checkedRoom.snapshot.sharedSnapshot()
+            acceptedRevision = checkedRoom.revision
+            state = checkedRoom.snapshot.withLocalView(state)
+            persistCurrent()
+        }
+        permissionMessage = ""
+        startSync()
+        schedule()
+        return true
+    }
+
+    private fun loadLocal(): WorkspaceState = runCatching { repository.load() }.getOrNull() ?: WorkspaceSeed.create()
+
+    private fun loadCloud(initial: WorkspaceState, localView: WorkspaceState? = null) {
+        val cached = teamStorage?.load(teamSettings)
+        anchor = cached?.anchor ?: initial.sharedSnapshot()
+        acceptedRevision = cached?.acceptedRevision
+        state = cached?.working ?: localView?.let { initial.withLocalView(it) } ?: initial
+    }
+
+    fun syncNow() {
+        if (teamSettings.configured) {
+            rejectedAt = null
+            syncSignal.trySend(Unit)
+        }
+    }
+
+    private fun startSync() {
+        rejectedAt = null
+        if (!teamSettings.configured) {
+            teamStatus = TeamSyncStatus.Local
+            return
+        }
+        teamStatus = TeamSyncStatus.Connecting
+        syncJob = scope?.launch {
+            while (isActive) {
+                syncOnce()
+                withTimeoutOrNull(3000L) { syncSignal.receive() }
+            }
+        }
+    }
+
+    internal suspend fun syncOnce() {
+        val settings = teamSettings
+        if (!settings.configured || syncActive) return
+        val requestGeneration = generation
+        fun current() = generation == requestGeneration
+        syncActive = true
+        try {
+            val remote = teamRemote.pull(settings)
+            if (!current()) return
+            if (remote == null && acceptedRevision != null) {
+                teamStatus = TeamSyncStatus.Conflict("云端房间已不存在")
+                return
+            }
+            if (remote == null && (teamRole != TeamRole.OWNER || rejectedAt == 0)) {
+                teamStatus = TeamSyncStatus.Rejected("请由管理员初始化房间")
+                return
+            }
+            if (remote != null) {
+                if ((acceptedRevision ?: 0) > remote.revision) {
+                    teamStatus = TeamSyncStatus.Conflict("云端版本倒退")
+                    return
+                }
+                val receivedNewVersion = remote.revision != acceptedRevision
+                if (receivedNewVersion) {
+                    val working = mergeTeamSnapshots(anchor, state, remote.snapshot)
+                    val intervalChanged = working.interval != state.interval
+                    val remoteChanged = anchor.sharedContent() != remote.snapshot.sharedContent()
+                    state = working
+                    if (remoteChanged) history = emptyList()
+                    anchor = remote.snapshot.sharedSnapshot()
+                    acceptedRevision = remote.revision
+                    if (intervalChanged) schedule()
+                }
+                if ((receivedNewVersion || persistenceMessage.contains("失败")) && !persistCurrent()) {
+                    teamStatus = TeamSyncStatus.Offline(true)
+                    return
+                }
+                if (state.sharedContent() == anchor.sharedContent()) {
+                    if (rejectedAt == null) teamStatus = TeamSyncStatus.Connected(remote.revision, remote.updatedAt, remote.updatedBy)
+                    return
+                }
+            }
+            val expected = remote?.revision ?: 0
+            val sent = state.sharedSnapshot().copy(revision = maxOf(state.revision, expected + 1))
+            val receipt = try {
+                teamRemote.push(settings, expected, sent)
+            } catch (rejected: SyncRejected) {
+                if (!current()) return
+                val backup = teamStorage?.preserve(settings, state) ?: true
+                if (backup) {
+                    // Retain independent edits that arrived while the rejected request was in flight.
+                    state = runCatching { mergeTeamSnapshots(sent, state, anchor) }
+                        .getOrElse { anchor.withLocalView(state) }
+                    history = emptyList()
+                    rejectedAt = expected
+                    persistCurrent()
+                    schedule()
+                }
+                teamStatus = TeamSyncStatus.Rejected(rejected.message.orEmpty())
+                return
+            }
+            if (!current()) return
+            anchor = sent.copy(revision = receipt.revision)
+            acceptedRevision = receipt.revision
+            rejectedAt = null
+            state = state.copy(revision = maxOf(state.revision, receipt.revision))
+            persistCurrent()
+            teamStatus = TeamSyncStatus.Connected(receipt.revision, receipt.updatedAt, settings.actorName)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: SyncConflict) {
+            if (current()) teamStatus = TeamSyncStatus.Conflict("其他成员刚保存，正在重新拉取")
+        } catch (conflict: MergeConflict) {
+            if (current()) teamStatus = TeamSyncStatus.Conflict(conflict.record)
+        } catch (rejected: SyncRejected) {
+            if (current()) teamStatus = TeamSyncStatus.Rejected(rejected.message.orEmpty())
+        } catch (_: Exception) {
+            if (current()) teamStatus = TeamSyncStatus.Offline(state.sharedContent() != anchor.sharedContent())
+        } finally {
+            if (current()) syncActive = false
+        }
+    }
+
     init {
+        if (teamSettings.configured) loadCloud(state)
         // An interrupted HTTP request can have reached Feishu before the process exited.
         update(recordUndo = false) { current ->
             current.copy(receipts = current.receipts.map {
@@ -58,23 +383,35 @@ class WorkspaceStore(
             })
         }
         schedule()
+        startSync()
     }
 
     private fun id() = UUID.randomUUID().toString()
 
-    fun update(recordUndo: Boolean = true, persist: Boolean = true, transform: (WorkspaceState) -> WorkspaceState) {
+    private fun update(
+        recordUndo: Boolean = true, persist: Boolean = true, action: TeamAction? = null,
+        nodeId: String? = null, transform: (WorkspaceState) -> WorkspaceState
+    ) {
+        if (action != null && !requirePermission(action, state.nodes.firstOrNull { it.id == nodeId })) return
         val next = transform(state)
         if (next == state) return
-        val updated = if (persist) WorkspaceReview.expire(next) else next
+        val hasSharedEdit = next.sharedContent() != state.sharedContent()
+        val updated = if (persist && teamRole == TeamRole.OWNER && hasSharedEdit) WorkspaceReview.expire(next) else next
         if (recordUndo) history = (history + (state to updated)).takeLast(20)
+        val sharedChanged = teamSettings.configured && hasSharedEdit
         state = updated
-        if (persist) save()
+        if (persist && persistCurrent() && sharedChanged) syncNow()
     }
 
-    fun save(): Boolean {
-        if (readFailed) return false
-        val saved = runCatching { repository.save(state) }.getOrDefault(false)
-        persistenceMessage = if (saved) "已保存在本机 · 单人模式" else "本机保存失败，请重试"
+    fun save(): Boolean = persistCurrent().also { if (it && teamSettings.configured) syncNow() }
+
+    private fun persistCurrent(): Boolean {
+        if (!teamSettings.configured && readFailed) return false
+        val saved = runCatching {
+            if (teamSettings.configured) teamStorage?.save(teamSettings, TeamCache(state, anchor, acceptedRevision)) ?: repository.save(state)
+            else repository.save(state)
+        }.getOrDefault(false)
+        persistenceMessage = if (saved) "已保存在本机" else "本机保存失败，请重试"
         return saved
     }
 
@@ -88,56 +425,63 @@ class WorkspaceStore(
     }
     fun openEvidence(id: String = "") { evidenceFocus = id to evidenceFocus.second + 1 }
     fun locateReview(id: String) { reviewFocus = id to reviewFocus.second + 1 }
-    fun addIdea(title: String, body: String) = update { WorkspaceOperations.addIdea(it, id(), title, body) }
-    fun edit(id: String, title: String, body: String) = update { WorkspaceOperations.edit(it, id, title, body) }
-    fun comment(nodeId: String, text: String) = update { WorkspaceOperations.comment(it, nodeId, id(), text, now()) }
-    fun editPinNote(id: String, note: String) = update { current ->
+    fun addIdea(title: String, body: String) = update(action = TeamAction.CREATE) {
+        WorkspaceOperations.addIdea(it, id(), title, body, author = teamSettings.actorName, createdBy = teamSettings.actorName)
+    }
+    fun edit(id: String, title: String, body: String) = update(action = TeamAction.EDIT, nodeId = id) { WorkspaceOperations.edit(it, id, title, body) }
+    fun comment(nodeId: String, text: String) = update { WorkspaceOperations.comment(it, nodeId, id(), text, now(), teamSettings.actorName) }
+    fun editPinNote(id: String, note: String) = update(action = TeamAction.EDIT, nodeId = id) { current ->
         val node = current.nodes.firstOrNull { it.id == id } ?: return@update current
         val value = note.take(12000)
         if (node.note == value) current else current.copy(revision = current.revision + 1,
             nodes = current.nodes.map { if (it.id == id) it.copy(note = value) else it })
     }
-    fun makeTask(id: String) = update { WorkspaceOperations.makeTask(it, id) }
-    fun toggleTask(id: String) = update { WorkspaceOperations.toggleTask(it, id) }
+    fun makeTask(id: String) = update(action = TeamAction.TASK) { WorkspaceOperations.makeTask(it, id) }
+    fun toggleTask(id: String) = update(action = TeamAction.EDIT, nodeId = id) { WorkspaceOperations.toggleTask(it, id) }
     fun move(id: String, x: Float, y: Float, maxY: Float) =
-        update { WorkspaceOperations.move(it, id, x, y, maxY) }
+        update(action = TeamAction.EDIT, nodeId = id) { WorkspaceOperations.move(it, id, x, y, maxY) }
 
-    fun addTask(decisionId: String, title: String) = update { current ->
+    fun addTask(decisionId: String, title: String) = update(action = TeamAction.TASK) { current ->
         val decision = current.nodes.firstOrNull { it.id == decisionId && it.kind == NodeKind.DECISION && !it.pending } ?: return@update current
         val taskId = id()
-        val created = WorkspaceOperations.addIdea(current, taskId, title, "", decision.id, "")
+        val created = WorkspaceOperations.addIdea(current, taskId, title, "", decision.id, "", teamSettings.actorName)
         if (created == current) return@update current
         val (x, y) = WorkspaceOperations.freePosition(current.nodes.filter { it.kind == NodeKind.DECISION || it.kind == NodeKind.TASK })
         created.copy(nodes = created.nodes.map {
             if (it.id == taskId) it.copy(kind = NodeKind.TASK, x = x, y = y) else it
         })
     }
-    fun saveArtifact(title: String, markdown: String, sourceId: String) = update {
+    fun saveArtifact(title: String, markdown: String, sourceId: String) = update(action = TeamAction.ARTIFACT) {
         WorkspaceOperations.saveArtifact(it, id(), title, markdown, sourceId, now())
     }
 
-    fun editDeliveryDetails(id: String, owner: String, due: String) = update { current ->
+    fun editDeliveryDetails(id: String, owner: String, due: String) = update(action = TeamAction.EDIT, nodeId = id) { current ->
         if (due.isNotBlank() && runCatching { java.time.LocalDate.parse(due) }.isFailure) return@update current
         val node = current.nodes.firstOrNull { it.id == id && !it.pending && it.kind in setOf(NodeKind.TASK, NodeKind.DECISION) } ?: return@update current
-        val edited = node.copy(author = owner.trim().take(80), dueDate = due)
+        val edited = node.copy(author = owner.trim().take(80), dueDate = due, createdBy = node.createdBy ?: node.author)
         if (edited == node) current else current.copy(revision = current.revision + 1,
             nodes = current.nodes.map { if (it.id == id) edited.copy(contentRevision = current.revision + 1) else it })
     }
 
-    fun deleteIdea(id: String) = update { current ->
+    fun deleteIdea(id: String) = update(action = TeamAction.DELETE, nodeId = id) { current ->
         val node = current.nodes.firstOrNull { it.id == id } ?: return@update current
-        if (current.nodes.size == 1 || node.pending || node.kind !in setOf(NodeKind.IDEA, NodeKind.DISCUSSION) ||
-            current.proposals.any { it.nodeId == id } || current.artifacts.any { it.sourceNodeId == id }) return@update current
+        if (current.nodes.size == 1 || current.artifacts.any { it.sourceNodeId == id }) return@update current
+        if (teamRole != TeamRole.OWNER && (node.pending || node.kind == NodeKind.DECISION ||
+            current.proposals.any { it.nodeId == id })) {
+            permissionMessage = denial(TeamAction.REVIEW)
+            return@update current
+        }
         val nodes = current.nodes.filterNot { it.id == id }.map {
             if (it.parentId == id) it.copy(parentId = node.parentId?.takeUnless { parent -> parent == it.id }) else it
         }
         current.copy(revision = current.revision + 1, nodes = nodes,
             selectedId = if (current.selectedId == id) nodes.first().id else current.selectedId,
             pins = current.pins.filterValues { it != id },
+            proposals = current.proposals.filterNot { it.nodeId == id },
             evidence = current.evidence.map { it.copy(nodeIds = it.nodeIds - id) })
     }
 
-    fun addDraft(agent: String, text: String, source: WorkspaceNode?) = update { current ->
+    fun addDraft(agent: String, text: String, source: WorkspaceNode?) = update(action = TeamAction.CREATE) { current ->
         val prompt = text.trim().take(4000)
         if (prompt.isBlank()) return@update current
         val title = prompt.lineSequence().first().take(120)
@@ -155,13 +499,14 @@ class WorkspaceStore(
             drafts = listOf(AgentDraft(id(), agent, title, body, source?.id)) + current.drafts)
     }
 
-    fun adoptDraft(id: String) = update { current ->
+    fun adoptDraft(id: String) = update(action = TeamAction.CREATE) { current ->
         val draft = current.drafts.firstOrNull { it.id == id } ?: return@update current
-        WorkspaceOperations.addIdea(current, this.id(), draft.title, draft.body, draft.sourceNodeId, draft.agent)
+        WorkspaceOperations.addIdea(current, this.id(), draft.title, draft.body, draft.sourceNodeId, draft.agent, teamSettings.actorName)
             .copy(drafts = current.drafts.filterNot { it.id == id })
     }
 
-    fun saveEvidence(id: String?, title: String, body: String, url: String) = update { current ->
+    fun saveEvidence(id: String?, title: String, body: String, url: String) =
+        update(action = if (id == null) TeamAction.EVIDENCE else TeamAction.MANAGE_EVIDENCE) { current ->
         if (title.isBlank() || (url.isNotBlank() && !FeishuBridge.isWebLink(url))) return@update current
         val previous = current.evidence.firstOrNull { it.id == id }
         if (id != null && previous == null) return@update current
@@ -171,12 +516,12 @@ class WorkspaceStore(
             evidence = if (previous == null) listOf(item) + current.evidence else current.evidence.map { if (it.id == id) item else it })
     }
 
-    fun deleteEvidence(id: String) = update { current ->
+    fun deleteEvidence(id: String) = update(action = TeamAction.MANAGE_EVIDENCE) { current ->
         if (current.evidence.none { it.id == id }) current else current.copy(
             revision = current.revision + 1, evidence = current.evidence.filterNot { it.id == id })
     }
 
-    fun linkEvidence(evidenceId: String, nodeId: String) = update { current ->
+    fun linkEvidence(evidenceId: String, nodeId: String) = update(action = TeamAction.EVIDENCE) { current ->
         if (current.nodes.none { it.id == nodeId }) return@update current
         if (current.evidence.none { it.id == evidenceId && nodeId !in it.nodeIds }) return@update current
         current.copy(revision = current.revision + 1, evidence = current.evidence.map {
@@ -185,22 +530,24 @@ class WorkspaceStore(
     }
 
     fun review(id: String, accept: Boolean, rewrite: String? = null) =
-        update(recordUndo = false) { WorkspaceReview.review(it, id, accept, rewrite) }
+        update(recordUndo = false, action = TeamAction.REVIEW) { WorkspaceReview.review(it, id, accept, rewrite) }
 
     fun setInterval(interval: InspectionInterval) {
+        if (!requirePermission(TeamAction.INSPECT)) return
         if (state.interval == interval) return
         update(recordUndo = false) { it.copy(interval = interval) }
         schedule()
     }
 
     fun inspect() {
+        if (!requirePermission(TeamAction.INSPECT)) return
         update(recordUndo = false) { WorkspaceReview.inspect(it, now(), ::id) }
         schedule()
     }
 
     private fun schedule() {
         inspectionJob?.cancel()
-        val period = state.interval.minutes * 60_000L
+        val period = if (can(TeamAction.INSPECT)) state.interval.minutes * 60_000L else 0L
         nextInspectionAt = if (period == 0L) null else now() + period
         if (period > 0) inspectionJob = scope?.launch {
             waitForInspection(period)
@@ -211,6 +558,7 @@ class WorkspaceStore(
     fun setLayout(layout: SpaceLayout) = update(recordUndo = false) { it.copy(layout = layout) }
 
     fun pin(nodeId: String): Int? {
+        if (!requirePermission(TeamAction.PIN)) return null
         if (state.nodes.none { it.id == nodeId }) return null
         state.pins.entries.firstOrNull { it.value == nodeId }?.let { return it.key }
         val slot = (1..3).firstOrNull { it !in state.pins } ?: return null
@@ -218,9 +566,14 @@ class WorkspaceStore(
         return slot
     }
 
-    fun unpin(slot: Int) = update(recordUndo = false) { it.copy(pins = it.pins - slot) }
+    fun unpin(slot: Int) = update(recordUndo = false, action = TeamAction.PIN) { it.copy(pins = it.pins - slot) }
 
     fun deliver(nodeId: String, settings: FeishuSettings) {
+        if (!requirePermission(TeamAction.DELIVER)) return
+        if (!canDeliver) {
+            permissionMessage = "🔒 请先连接云端核验管理员身份"
+            return
+        }
         val worker = scope ?: return
         val node = state.nodes.firstOrNull { it.id == nodeId && !it.pending && it.kind in setOf(NodeKind.TASK, NodeKind.DECISION) } ?: return
         val key = state.deliveryKey(node)
@@ -232,8 +585,17 @@ class WorkspaceStore(
             state = previous
             return
         }
+        trackedDeliveries++
         worker.launch {
-            val result = sendCard(settings, node, key)
+            val result = try {
+                sendCard(settings, node, key)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                FeishuPushResult(false, "发送响应不明确，请核实飞书群", uncertain = true)
+            } finally {
+                trackedDeliveries--
+            }
             val outcome = when {
                 result.success -> DeliveryStatus.SYNCED
                 result.uncertain -> DeliveryStatus.UNKNOWN
@@ -241,23 +603,27 @@ class WorkspaceStore(
             }
             update(recordUndo = false) { current ->
                 current.copy(receipts = current.receipts.map {
-                    if (it === receipt) it.copy(status = outcome, at = now(), message = result.message) else it
+                    if (it.key == key && it.at == receipt.at && it.status == DeliveryStatus.SENDING) {
+                        it.copy(status = outcome, at = now(), message = result.message)
+                    } else it
                 })
             }
         }
     }
 
     fun resolveDelivery(key: String, delivered: Boolean) {
+        if (!requirePermission(TeamAction.DELIVER)) return
         val receipt = state.receipts.firstOrNull { it.key == key && it.status == DeliveryStatus.UNKNOWN } ?: return
         update(recordUndo = false) { current ->
             current.copy(receipts = current.receipts.map {
-                if (it === receipt) it.copy(status = if (delivered) DeliveryStatus.SYNCED else DeliveryStatus.FAILED,
+                if (it.key == key && it.at == receipt.at && it.status == DeliveryStatus.UNKNOWN) it.copy(status = if (delivered) DeliveryStatus.SYNCED else DeliveryStatus.FAILED,
                     message = if (delivered) "已人工核实飞书群消息" else "已人工核实，允许重试") else it
             })
         }
     }
 
     fun undo() {
+        if (!requirePermission(TeamAction.UNDO)) return
         val (before, after) = history.lastOrNull() ?: return
         history = history.dropLast(1)
         update(recordUndo = false) { current ->
@@ -300,7 +666,8 @@ class WorkspaceStore(
     companion object {
         @Volatile private var instance: WorkspaceStore? = null
         fun get(context: Context): WorkspaceStore = instance ?: synchronized(this) {
-            instance ?: WorkspaceStore(LocalWorkspaceRepository(context), CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate))
+            instance ?: WorkspaceStore(LocalWorkspaceRepository(context), CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+                teamStorage = LocalTeamStorage(context))
                 .also { instance = it }
         }
     }

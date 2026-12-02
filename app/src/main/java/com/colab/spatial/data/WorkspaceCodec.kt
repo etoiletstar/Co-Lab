@@ -15,6 +15,7 @@ object WorkspaceCodec {
             put("parentId", node.parentId ?: JSONObject.NULL)
             put("pending", node.pending); put("completed", node.completed)
             put("contentRevision", node.contentRevision); put("dueDate", node.dueDate); put("note", node.note)
+            node.createdBy?.let { put("createdBy", it) }
             put("comments", records(node.comments) { comment ->
                 put("id", comment.id); put("author", comment.author); put("text", comment.text); put("createdAt", comment.createdAt)
             })
@@ -61,7 +62,7 @@ object WorkspaceCodec {
             comments = item.getJSONArray("comments").mapObjects { comment -> NodeComment(
                 comment.getString("id"), comment.getString("author"), comment.getString("text"), comment.getLong("createdAt")
             ) }, pending = item.optBoolean("pending"), completed = item.optBoolean("completed"),
-            contentRevision = item.optInt("contentRevision"), dueDate = item.optString("dueDate"), note = item.optString("note")
+            contentRevision = item.optInt("contentRevision"), dueDate = item.optString("dueDate"), note = item.optString("note"), createdBy = item.optionalString("createdBy")
         ) }
         val ids = nodes.map { it.id }.toSet()
         require(nodes.isNotEmpty() && ids.size == nodes.size)

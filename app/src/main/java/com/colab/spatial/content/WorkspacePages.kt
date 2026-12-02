@@ -111,21 +111,27 @@ internal fun WorkspacePage(
                 .padding(horizontal = 18.dp, vertical = 8.dp)
                 .glass(26, fill = Color(0xCC11192B))
                 .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            content = content
-        )
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            content()
+            val message = workspaceStore().permissionMessage
+            if (message.isNotBlank()) Caption(message)
+        }
     }
 }
 
 @Composable
 internal fun WorkspaceAction(label: String, enabled: Boolean = true, secondary: Boolean = false,
-                             icon: String? = null, onClick: () -> Unit) {
-    Button(onClick = onClick, enabled = enabled,
+                             icon: String? = null, denied: String? = null, onClick: () -> Unit) {
+    val modifier = Modifier.testTag(label).then(
+        if (denied == null) Modifier else Modifier.semantics { contentDescription = "$label · $denied" }
+    )
+    Button(onClick = onClick, enabled = enabled && denied == null,
         colors = if (secondary) ButtonDefaults.buttonColors(containerColor = PicoTheme.colorScheme.fillSecondary,
             contentColor = PicoTheme.colorScheme.labelPrimary) else ButtonDefaults.buttonColors(
             containerColor = Brand.brandBlue, contentColor = PicoTheme.colorScheme.labelPrimaryLight),
-        leadingIcon = icon?.let { { BrandIcon(it) } }, modifier = Modifier.testTag(label)
-    ) { Text(label) }
+        leadingIcon = icon?.let { { BrandIcon(it) } }, modifier = modifier
+    ) { Text(if (denied == null) label else "🔒 $label") }
 }
 
 @Composable
@@ -161,16 +167,18 @@ internal fun Caption(text: String) {
 }
 
 @Composable
-internal fun EditField(label: String, value: String, limit: Int = 120, secret: Boolean = false, onChange: (String) -> Unit) {
-    TextField(value, { onChange(it.take(limit)) },
+internal fun EditField(
+    label: String, value: String, limit: Int = 120, secret: Boolean = false, readOnly: Boolean = false, onChange: (String) -> Unit
+) {
+    TextField(value, { onChange(it.take(limit)) }, readOnly = readOnly,
         modifier = Modifier.fillMaxWidth().testTag(label).semantics { contentDescription = label },
         placeholder = { Text(label) }, singleLine = true,
         visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None)
 }
 
 @Composable
-private fun NotesField(label: String, value: String, limit: Int = 12000, onChange: (String) -> Unit) {
-    TextArea(value, { onChange(it.take(limit)) }, modifier = Modifier.fillMaxWidth().height(108.dp).testTag(label).semantics { contentDescription = label },
+private fun NotesField(label: String, value: String, limit: Int = 12000, enabled: Boolean = true, onChange: (String) -> Unit) {
+    TextArea(value, { onChange(it.take(limit)) }, enabled = enabled, modifier = Modifier.fillMaxWidth().height(108.dp).testTag(label).semantics { contentDescription = label },
         placeholder = { Text(label) }, maxLines = 4)
 }
 
@@ -184,6 +192,7 @@ fun WorkbenchPage() {
     var prompt by rememberSaveable { mutableStateOf("") }
     val input = if (tab == 0) capture else prompt
     val selected = state.selected
+    val createDenied = store.lock(TeamAction.CREATE)
     WorkspacePage("创意工作台", "chat.svg") {
         // 品牌团队实况与指标头卡（与正中央深透玻璃视觉统一）
         Row(
@@ -207,8 +216,21 @@ fun WorkbenchPage() {
             WorkspaceAction("返回项目列表", secondary = true) { store.returnToProjectList() }
             WorkspaceAction("定位画布", secondary = true, icon = "Branch.svg") { store.locate(state.selectedId) }
         }
+        if (store.teamSettings.accountName.isBlank()) {
+            ActionRow {
+                TeamRole.entries.forEach { role ->
+                    ToggleableChip(label = { Text(role.label) }, isToggleOn = role == store.teamRole,
+                        onClick = { store.switchRole(role) })
+                }
+            }
+        } else {
+            Caption(store.teamRole.label)
+        }
+        Caption("${store.teamSettings.actorName} · ${store.teamStatus.label}")
         WorkspaceTabs(listOf("采集", "Agent"), tab) { tab = it }
         ScrollBody(Modifier.weight(1f)) {
+            TeamCloudSettings(store)
+            if (createDenied != null) Caption(createDenied)
             if (tab == 1) {
                 ActionRow {
                     listOf("海盐" to "协作 Agent", "青柠" to "设计 Agent").forEach { (name, role) ->
@@ -222,7 +244,7 @@ fun WorkbenchPage() {
                     if (tab == 0) capture = it else prompt = it
                 }
                 WorkspaceAction(if (tab == 0) "存为草稿" else "委派并生成草稿", enabled = input.isNotBlank(),
-                    icon = if (tab == 0) "add.svg" else "ai_stars.svg") {
+                    icon = if (tab == 0) "add.svg" else "ai_stars.svg", denied = createDenied) {
                     store.addDraft(if (tab == 0) "我" else agent, input, selected)
                     if (tab == 0) capture = "" else prompt = ""
                 }
@@ -233,7 +255,7 @@ fun WorkbenchPage() {
                         Caption("${draft.agent} · 草稿")
                         DText(draft.title, 20, bold = true)
                         DocumentBody(draft.body)
-                        WorkspaceAction("采纳为项目 Idea", icon = "check.svg") {
+                        WorkspaceAction("采纳为项目 Idea", icon = "check.svg", denied = createDenied) {
                             store.adoptDraft(draft.id)
                             store.locate(store.state.selectedId)
                         }
@@ -242,6 +264,145 @@ fun WorkbenchPage() {
             }
         }
     }
+}
+
+internal fun WorkspaceStore.lock(action: TeamAction, node: WorkspaceNode? = null): String? =
+    if (can(action, node)) null else denial(action)
+
+@Composable
+private fun TeamCloudSettings(store: WorkspaceStore) {
+    val context = LocalContext.current
+    val settings = store.teamSettings
+    val signedIn = settings.accountName.isNotBlank()
+    val pending = store.pendingTeamSession
+    var loginOpen by rememberSaveable { mutableStateOf(false) }
+    var roomOpen by rememberSaveable { mutableStateOf(false) }
+    var open by rememberSaveable { mutableStateOf(false) }
+    var server by rememberSaveable(settings.serverUrl) { mutableStateOf(settings.serverUrl) }
+    var room by rememberSaveable(settings.roomId) { mutableStateOf(settings.roomId) }
+    var actor by rememberSaveable(settings.actorName) { mutableStateOf(settings.actorName) }
+    var token by remember(settings.profile, settings.token) { mutableStateOf(settings.token) }
+    var error by remember { mutableStateOf("") }
+    LaunchedEffect(signedIn) {
+        if (signedIn) {
+            loginOpen = false
+            open = false
+        }
+    }
+    LaunchedEffect(settings.roomId) { roomOpen = false }
+    ActionRow {
+        if (signedIn) {
+            WorkspaceAction(if (roomOpen) "收起房间设置" else "切换房间", secondary = true) { roomOpen = !roomOpen }
+            WorkspaceAction("复制房间号", secondary = true) {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Co-Lab 房间号", settings.roomId))
+            }
+            WorkspaceAction("退出登录", secondary = true) {
+                if (store.signOut()) loginOpen = true
+            }
+        } else if (pending != null) {
+            WorkspaceAction("取消登录", enabled = !store.authBusy, secondary = true) { store.signOut() }
+        } else {
+            WorkspaceAction(if (loginOpen) "收起登录" else "团队账号登录", secondary = loginOpen) {
+                loginOpen = !loginOpen
+                open = false
+            }
+            WorkspaceAction(if (open) "收起华为云设置" else "华为云同步设置", secondary = true) {
+                open = !open
+                loginOpen = false
+            }
+        }
+        WorkspaceAction("🔄 立即同步", enabled = settings.configured, secondary = true) { store.syncNow() }
+    }
+    if (signedIn) {
+        Caption("账号 ${settings.accountName} · 房间 ${settings.roomId}")
+        if (roomOpen) WorkspaceCard { TeamRoomFields(store, settings.roomId) }
+        else if (store.authMessage.isNotBlank()) Caption(store.authMessage)
+    } else if (pending != null) WorkspaceCard {
+        TeamRoomFields(store, pending.roomId)
+    } else if (loginOpen) WorkspaceCard {
+        TeamLoginFields(store)
+    }
+    if (!signedIn && pending == null && open) WorkspaceCard {
+        EditField("服务器地址（HTTP 或 HTTPS）", server, 2048) { server = it }
+        EditField("房间号", room, 64) { room = it }
+        EditField("成员名称", actor, 80) { actor = it }
+        EditField("成员令牌（正式部署）", token, 512, secret = true) { token = it }
+        if (token.isNotBlank() && server.trim().startsWith("http://")) Caption("正式部署请使用 HTTPS 传输成员令牌。")
+        if (server.isNotBlank() && token.isBlank()) Caption("未配置成员令牌时，仅限受控网络演示。")
+        val valid = (server.isBlank() || TeamSettings.validServer(server)) && TeamSettings.validRoom(room.trim()) && actor.isNotBlank()
+        if (!valid) Caption("请输入有效服务器地址、房间号和成员名称。")
+        if (error.isNotBlank()) Caption(error)
+        WorkspaceAction("保存同步设置", valid) {
+            val saved = store.configureTeam(settings.copy(serverUrl = server, roomId = room, actorName = actor, token = token))
+            error = if (saved) "" else store.permissionMessage.ifBlank { "本机缓存保存失败，请重试。" }
+            if (saved) open = false
+        }
+    }
+}
+
+@Composable
+internal fun TeamLoginFields(store: WorkspaceStore, onLocal: (() -> Unit)? = null) {
+    var username by rememberSaveable { mutableStateOf("") }
+    var registering by rememberSaveable { mutableStateOf(false) }
+    var password by remember { mutableStateOf("") }
+    var confirmation by remember { mutableStateOf("") }
+    var inviteCode by remember { mutableStateOf("") }
+    var submitted by remember { mutableStateOf(false) }
+    WorkspaceTabs(listOf("使用已有账号", "注册账号"), if (registering) 1 else 0) { selected ->
+        if (!store.authBusy && registering != (selected == 1)) {
+            registering = selected == 1
+            password = ""
+            confirmation = ""
+            inviteCode = ""
+            submitted = false
+        }
+    }
+    EditField("账号", username, 64, readOnly = store.authBusy) { username = it }
+    EditField("密码", password, 128, readOnly = store.authBusy, secret = true) { password = it }
+    val mismatch = registering && confirmation.isNotEmpty() && confirmation != password
+    if (registering) {
+        EditField("确认密码", confirmation, 128, readOnly = store.authBusy, secret = true) { confirmation = it }
+        EditField("邀请码（选填）", inviteCode, 64, readOnly = store.authBusy, secret = true) { inviteCode = it }
+        Caption(if (mismatch) "两次输入的密码不一致。" else "密码至少 12 位。")
+    }
+    if (submitted && store.authMessage.isNotBlank()) Caption(store.authMessage)
+    val ready = username.isNotBlank() && password.isNotEmpty() &&
+        (!registering || confirmation == password)
+    val action = if (registering) "创建账号" else "登录"
+    ActionRow {
+        WorkspaceAction(if (store.authBusy) "$action 中…" else action, enabled = !store.authBusy && ready) {
+            submitted = true
+            if (registering) store.registerAccount(TeamSettings.PUBLIC_SERVER, username, password, inviteCode)
+            else store.signIn(TeamSettings.PUBLIC_SERVER, username, password)
+        }
+        if (onLocal != null) WorkspaceAction("进入单人模式", enabled = !store.authBusy, secondary = true, onClick = onLocal)
+    }
+}
+
+@Composable
+internal fun TeamRoomFields(store: WorkspaceStore, initialRoom: String) {
+    var room by rememberSaveable(initialRoom) { mutableStateOf("") }
+    EditField("房间号", room, 64, readOnly = store.authBusy) { room = it }
+    if (initialRoom.isNotBlank()) Caption("当前关联房间：$initialRoom")
+    if (store.authMessage.isNotBlank()) Caption(store.authMessage)
+    ActionRow {
+        WorkspaceAction("创建房间", enabled = !store.authBusy) { store.createRoom() }
+        WorkspaceAction("加入房间", enabled = !store.authBusy && room.isNotBlank(), secondary = true) {
+            store.joinRoom(room)
+        }
+    }
+}
+
+@Composable
+private fun rememberRemoteText(id: String, remote: String): MutableState<String> {
+    val input = rememberSaveable(id) { mutableStateOf(remote) }
+    var previous by rememberSaveable(id) { mutableStateOf(remote) }
+    LaunchedEffect(remote) {
+        if (input.value == previous) input.value = remote
+        previous = remote
+    }
+    return input
 }
 
 private enum class CanvasZone(val label: String) { IDEAS("原始 Idea"), REVIEW("待审提案"), DECISIONS("已确认决议") }
@@ -313,6 +474,7 @@ fun CanvasPage(
         launch { vertical.animateScrollTo((y.coerceAtLeast(0f) * density).roundToInt()) }
     }
     fun pinNode(nodeId: String) {
+        if (!store.requirePermission(TeamAction.PIN)) return
         val slot = store.pin(nodeId)
         if (slot == null) {
             notice = "已打开 3 张空间便笺，移除一张后可继续。"
@@ -449,12 +611,17 @@ fun CanvasPage(
                             val status = reviewById[selected.id]?.status ?: ReviewStatus.PENDING
                             WorkspaceAction("收起节点详情", secondary = true) { editing = false }
                             Caption(status.label)
-                            DText(selected.title, 20, bold = true)
-                            DocumentBody(selected.body)
+                            if (store.can(TeamAction.EDIT, selected)) NodeEditFields(selected, store)
+                            else {
+                                DText(selected.title, 20, bold = true)
+                                DocumentBody(selected.body)
+                            }
                             WorkspaceAction("打开评审", secondary = true) {
                                 store.locateReview(selected.id)
                                 navigator.openWindowContainer(Windows.Assistant, tag = Windows.Assistant)
                             }
+                            NodeDeleteActions(selected, store) { editing = false }
+                            NodeComments(selected, store)
                         }
                     } else CanvasNodeEditor(selected, store, panel, onClose = { editing = false })
                 }
@@ -466,7 +633,7 @@ fun CanvasPage(
                     placeholder = { Text("便笺标题") }, singleLine = true)
                 TextField(body, { body = it.take(12000) }, modifier = Modifier.weight(2f).testTag("便笺正文"),
                     placeholder = { Text("正文（选填）") }, singleLine = true)
-                WorkspaceAction("创建便笺", enabled = title.isNotBlank()) {
+                WorkspaceAction("创建便笺", enabled = title.isNotBlank(), denied = store.lock(TeamAction.CREATE)) {
                     store.addIdea(title, body)
                     store.locate(store.state.selectedId)
                     title = ""
@@ -479,9 +646,9 @@ fun CanvasPage(
         }
         if (notice.isNotBlank()) Caption(notice)
         ActionRow(Modifier.glass(24, ChipFill).padding(8.dp)) {
-            WorkspaceAction("新建便笺", icon = "add.svg") { adding = !adding }
-            WorkspaceAction("撤销", store.canUndo, secondary = true) { store.undo() }
-            WorkspaceAction("固定到 MR 空间", selected != null, secondary = true) { selected?.let { pinNode(it.id) } }
+            WorkspaceAction("新建便笺", icon = "add.svg", denied = store.lock(TeamAction.CREATE)) { adding = !adding }
+            WorkspaceAction("撤销", store.canUndo, secondary = true, denied = store.lock(TeamAction.UNDO)) { store.undo() }
+            WorkspaceAction("固定到 MR 空间", selected != null, secondary = true, denied = store.lock(TeamAction.PIN)) { selected?.let { pinNode(it.id) } }
             if (!editing) WorkspaceAction("节点详情", selected != null, secondary = true) { editing = true }
             SpaceLayout.entries.forEach { layout ->
                 ToggleableChip(label = { Text(layout.label) }, isToggleOn = state.layout == layout,
@@ -504,12 +671,9 @@ fun CanvasPage(
 
 @Composable
 private fun CanvasNodeEditor(node: WorkspaceNode, store: WorkspaceStore, modifier: Modifier, onClose: () -> Unit) {
-    var title by rememberSaveable(node.id, node.title) { mutableStateOf(node.title) }
-    var body by rememberSaveable(node.id, node.body) { mutableStateOf(node.body) }
-    var comment by rememberSaveable { mutableStateOf("") }
+    val editDenied = store.lock(TeamAction.EDIT, node)
     var createTask by rememberSaveable { mutableStateOf(false) }
     var taskTitle by rememberSaveable { mutableStateOf("") }
-    var deleting by rememberSaveable { mutableStateOf(false) }
     val navigator = LocalSpatialNavigator.current
     ScrollBody(modifier.glass(18, CardFill).padding(12.dp)) {
         ActionRow {
@@ -518,24 +682,21 @@ private fun CanvasNodeEditor(node: WorkspaceNode, store: WorkspaceStore, modifie
         }
         if (node.kind == NodeKind.TASK) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = node.completed, onCheckedChange = { store.toggleTask(node.id) },
+                Checkbox(checked = node.completed, onCheckedChange = { store.toggleTask(node.id) }, enabled = store.can(TeamAction.EDIT, node),
                     modifier = Modifier.semantics { contentDescription = "任务完成状态" })
                 Caption(if (node.completed) "已完成" else "标记完成")
             }
         }
-        if (node.kind != NodeKind.DECISION) {
-            EditField("节点标题", title) { title = it }
-            NotesField("节点正文", body) { body = it }
-            WorkspaceAction("保存修改", title.isNotBlank() && (title != node.title || body != node.body)) {
-                store.edit(node.id, title, body)
-            }
-        } else {
+        if (node.kind != NodeKind.DECISION || editDenied == null) NodeEditFields(node, store)
+        else {
             DText(node.title, 20, bold = true)
             DocumentBody(node.body)
-            WorkspaceAction("由决议创建任务", secondary = true, icon = "task.svg") { createTask = !createTask }
+        }
+        if (node.kind == NodeKind.DECISION) {
+            WorkspaceAction("由决议创建任务", secondary = true, icon = "task.svg", denied = store.lock(TeamAction.TASK)) { createTask = !createTask }
             if (createTask) {
                 EditField("任务标题", taskTitle) { taskTitle = it }
-                WorkspaceAction("创建任务", enabled = taskTitle.isNotBlank()) {
+                WorkspaceAction("创建任务", enabled = taskTitle.isNotBlank(), denied = store.lock(TeamAction.TASK)) {
                     store.addTask(node.id, taskTitle)
                     store.locate(store.state.selectedId)
                     taskTitle = ""
@@ -544,12 +705,12 @@ private fun CanvasNodeEditor(node: WorkspaceNode, store: WorkspaceStore, modifie
             }
         }
         if (node.kind == NodeKind.TASK || node.kind == NodeKind.DECISION) {
-            var owner by rememberSaveable(node.author) { mutableStateOf(node.author) }
-            var due by rememberSaveable(node.dueDate) { mutableStateOf(node.dueDate) }
-            EditField("负责人", owner, 80) { owner = it }
-            EditField("截止日期（YYYY-MM-DD）", due, 10) { due = it }
+            var owner by rememberRemoteText(node.id, node.author)
+            var due by rememberRemoteText(node.id, node.dueDate)
+            EditField("负责人", owner, 80, readOnly = editDenied != null) { owner = it }
+            EditField("截止日期（YYYY-MM-DD）", due, 10, readOnly = editDenied != null) { due = it }
             val validDate = due.isBlank() || runCatching { java.time.LocalDate.parse(due) }.isSuccess
-            WorkspaceAction("保存负责人和截止日期", validDate && (owner != node.author || due != node.dueDate), secondary = true) {
+            WorkspaceAction("保存负责人和截止日期", validDate && (owner != node.author || due != node.dueDate), secondary = true, denied = editDenied) {
                 store.editDeliveryDetails(node.id, owner, due)
             }
         }
@@ -558,22 +719,49 @@ private fun CanvasNodeEditor(node: WorkspaceNode, store: WorkspaceStore, modifie
             store.openEvidence()
             navigator.openWindowContainer(Windows.Artifacts, tag = Windows.Artifacts)
         }
-        if (node.kind in setOf(NodeKind.IDEA, NodeKind.DISCUSSION) && store.state.nodes.size > 1 &&
-            store.state.artifacts.none { it.sourceNodeId == node.id }) {
-            if (deleting) {
-                ActionRow {
-                    WorkspaceAction("确认删除") { store.deleteIdea(node.id); onClose() }
-                    WorkspaceAction("取消", secondary = true) { deleting = false }
-                }
-            } else WorkspaceAction("删除节点", secondary = true) { deleting = true }
+        NodeDeleteActions(node, store, onClose)
+        if (editDenied != null) Caption(editDenied)
+        NodeComments(node, store)
+    }
+}
+
+@Composable
+private fun NodeEditFields(node: WorkspaceNode, store: WorkspaceStore) {
+    val denied = store.lock(TeamAction.EDIT, node)
+    var title by rememberRemoteText(node.id, node.title)
+    var body by rememberRemoteText(node.id, node.body)
+    EditField("节点标题", title, readOnly = denied != null) { title = it }
+    NotesField("节点正文", body, enabled = denied == null) { body = it }
+    WorkspaceAction("保存修改", title.isNotBlank() && (title != node.title || body != node.body), denied = denied) {
+        store.edit(node.id, title, body)
+    }
+}
+
+@Composable
+private fun NodeDeleteActions(node: WorkspaceNode, store: WorkspaceStore, onDeleted: () -> Unit) {
+    if (store.state.nodes.size == 1 || store.state.artifacts.any { it.sourceNodeId == node.id }) return
+    var deleting by rememberSaveable(node.id) { mutableStateOf(false) }
+    val denied = store.lock(TeamAction.DELETE, node)
+    if (deleting) {
+        ActionRow {
+            WorkspaceAction("确认删除", denied = denied) {
+                store.deleteIdea(node.id)
+                if (store.state.nodes.none { it.id == node.id }) onDeleted()
+            }
+            WorkspaceAction("取消", secondary = true) { deleting = false }
         }
-        HorizontalDivider()
-        node.comments.forEach { Caption("${it.author} · ${it.text}") }
-        NotesField("补充讨论", comment, 4000) { comment = it }
-        WorkspaceAction("发布讨论", comment.isNotBlank(), secondary = true) {
-            store.comment(node.id, comment)
-            comment = ""
-        }
+    } else WorkspaceAction("删除节点", secondary = true, denied = denied) { deleting = true }
+}
+
+@Composable
+private fun NodeComments(node: WorkspaceNode, store: WorkspaceStore) {
+    var comment by rememberSaveable(node.id) { mutableStateOf("") }
+    HorizontalDivider()
+    node.comments.forEach { Caption("${it.author} · ${it.text}") }
+    NotesField("补充讨论", comment, 4000) { comment = it }
+    WorkspaceAction("发布讨论", comment.isNotBlank(), secondary = true) {
+        store.comment(node.id, comment)
+        comment = ""
     }
 }
 
@@ -589,17 +777,21 @@ fun PinPage(slot: Int) {
             DText(node.title, 20, bold = true)
             if (node.kind == NodeKind.TASK) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Checkbox(checked = node.completed, onCheckedChange = { store.toggleTask(node.id) },
+                    Checkbox(checked = node.completed, onCheckedChange = { store.toggleTask(node.id) }, enabled = store.can(TeamAction.EDIT, node),
                         modifier = Modifier.semantics { contentDescription = "任务完成状态" })
                     Caption(if (node.completed) "已完成" else "标记完成")
                 }
             }
             if (node.body.isNotBlank()) DocumentBody(node.body)
-            NotesField("空间便笺备注", node.note) { store.editPinNote(node.id, it) }
+            if (store.can(TeamAction.EDIT, node)) NotesField("空间便笺备注", node.note) { store.editPinNote(node.id, it) }
+            else {
+                if (node.note.isNotBlank()) DocumentBody(node.note)
+                Caption(store.denial(TeamAction.EDIT))
+            }
         }
         ActionRow {
             WorkspaceAction("回到画布") { store.locate(node.id) }
-            WorkspaceAction("移除便笺", secondary = true) {
+            WorkspaceAction("移除便笺", secondary = true, denied = store.lock(TeamAction.PIN)) {
                 store.unpin(slot)
                 navigator.closeWindowContainer()
             }
@@ -639,7 +831,10 @@ fun AssistantPage() {
         }
     }
     val changes = remember(state.nodes, state.evidence, state.inspected, state.proposals) { WorkspaceReview.diff(state) }
+    val currentSources = remember(state.nodes, state.evidence, state.proposals) { WorkspaceReview.snapshot(state) }
     val remaining = deadline?.let { (it - clock + 999).coerceAtLeast(0) / 1000 }
+    val inspectDenied = store.lock(TeamAction.INSPECT)
+    val reviewDenied = store.lock(TeamAction.REVIEW)
     WorkspacePage("编排与评审", "ai_stars.svg") {
         // 总 Agent 定时巡检仪表盘头卡
         Row(
@@ -660,7 +855,7 @@ fun AssistantPage() {
                     )
                 }
             }
-            WorkspaceAction("⚡ 立即巡检", icon = "ai_stars.svg") { store.inspect(); tab = 0 }
+            WorkspaceAction("⚡ 立即巡检", icon = "ai_stars.svg", denied = inspectDenied) { store.inspect(); tab = 0 }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             WorkspaceStatTile("+${changes.count { it.kind == ChangeKind.ADDED }}", "新增 Idea", Brand.decisionInk, Modifier.weight(1f))
@@ -670,17 +865,19 @@ fun AssistantPage() {
         WorkspaceTabs(listOf("待审", "运行记录"), tab) { tab = it }
         ActionRow {
             InspectionInterval.entries.forEach { interval ->
-                ToggleableChip(label = { Text(interval.label) }, isToggleOn = state.interval == interval, onClick = { store.setInterval(interval) })
+                ToggleableChip(label = { Text(if (inspectDenied == null) interval.label else "🔒 ${interval.label}") },
+                    isToggleOn = state.interval == interval, enabled = inspectDenied == null, onClick = { store.setInterval(interval) })
             }
         }
+        if (reviewDenied != null) Caption(reviewDenied)
         if (tab == 0) {
             if (queue.isEmpty()) Caption("暂无待审提案")
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 items(queue, key = { it.id }) { node ->
                     val proposal = byId[node.id]
-                    val status = proposal?.status ?: ReviewStatus.PENDING
+                    val status = proposal?.let { WorkspaceReview.proposalStatus(it, currentSources) } ?: ReviewStatus.PENDING
                     var rewrite by rememberSaveable { mutableStateOf(false) }
-                    var rewritten by rememberSaveable(node.body) { mutableStateOf(node.body) }
+                    var rewritten by rememberRemoteText(node.id, node.body)
                     WorkspaceCard(Modifier.testTag("review.${node.id}")) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             Chip(label = { Text(status.label) }, onClick = null)
@@ -717,13 +914,13 @@ fun AssistantPage() {
                         }
                         if (status == ReviewStatus.PENDING) {
                             ActionRow {
-                                WorkspaceAction("采纳为决议") { store.review(node.id, true); store.locate(node.id) }
-                                WorkspaceAction("改写后确认", secondary = true) { rewrite = !rewrite }
-                                WorkspaceAction("退回", secondary = true) { store.review(node.id, false) }
+                                WorkspaceAction("采纳为决议", denied = reviewDenied) { store.review(node.id, true); store.locate(node.id) }
+                                WorkspaceAction("改写后确认", secondary = true, denied = reviewDenied) { rewrite = !rewrite }
+                                WorkspaceAction("退回", secondary = true, denied = reviewDenied) { store.review(node.id, false) }
                             }
                             if (rewrite) {
                                 NotesField("改写决议正文", rewritten) { rewritten = it }
-                                WorkspaceAction("确认改写", rewritten.isNotBlank()) {
+                                WorkspaceAction("确认改写", rewritten.isNotBlank(), denied = reviewDenied) {
                                     store.review(node.id, true, rewritten)
                                     store.locate(node.id)
                                 }
@@ -791,14 +988,15 @@ fun ArtifactsPage() {
                     val validUrl = url.isBlank() || FeishuBridge.isWebLink(url)
                     if (!validUrl) Caption("请输入有效的 HTTP 或 HTTPS 链接")
                     ActionRow {
-                        WorkspaceAction("保存证据", entryTitle.isNotBlank() && validUrl) {
+                        WorkspaceAction("保存证据", entryTitle.isNotBlank() && validUrl,
+                            denied = store.lock(if (editingId == null) TeamAction.EVIDENCE else TeamAction.MANAGE_EVIDENCE)) {
                             store.saveEvidence(editingId, entryTitle, entryBody, url)
                             evidenceOpen = false
                         }
                         WorkspaceAction("取消", secondary = true) { evidenceOpen = false }
                     }
                 }
-            } else WorkspaceAction("新增证据", icon = "add.svg") {
+            } else WorkspaceAction("新增证据", icon = "add.svg", denied = store.lock(TeamAction.EVIDENCE)) {
                 editingId = null; entryTitle = ""; entryBody = ""; url = ""; evidenceOpen = true
             }
             if (notice.isNotBlank()) Caption(notice)
@@ -822,7 +1020,8 @@ fun ArtifactsPage() {
                             if (entry.url.isNotBlank()) WorkspaceAction("在浏览器打开", secondary = true) {
                                 notice = FeishuBridge.openExternalBrowser(context, entry.url)
                             }
-                            WorkspaceAction("🔗 关联到当前画布节点", enabled = state.selected != null && !linked, secondary = true) {
+                            WorkspaceAction("🔗 关联到当前画布节点", enabled = state.selected != null && !linked, secondary = true,
+                                denied = store.lock(TeamAction.EVIDENCE)) {
                                 store.linkEvidence(entry.id, state.selectedId)
                             }
                         }
@@ -831,11 +1030,12 @@ fun ArtifactsPage() {
                             WorkspaceAction("定位 · ${source.title.take(24)}", secondary = true) { store.locate(nodeId) }
                         }
                         ActionRow {
-                            WorkspaceAction("编辑证据", secondary = true) {
+                            WorkspaceAction("编辑证据", secondary = true, denied = store.lock(TeamAction.MANAGE_EVIDENCE)) {
                                 editingId = entry.id; entryTitle = entry.title; entryBody = entry.body; url = entry.url
                                 evidenceOpen = true
                             }
-                            WorkspaceAction(if (deleting) "确认删除证据" else "删除证据", secondary = true) {
+                            WorkspaceAction(if (deleting) "确认删除证据" else "删除证据", secondary = true,
+                                denied = store.lock(TeamAction.MANAGE_EVIDENCE)) {
                                 if (deleting) store.deleteEvidence(entry.id) else deleting = true
                             }
                             if (deleting) WorkspaceAction("取消", secondary = true) { deleting = false }
@@ -869,7 +1069,7 @@ fun ArtifactsPage() {
                 HorizontalDivider()
                 Text("Markdown 版本历史", style = PicoTheme.typography.titleSmall)
                 ActionRow {
-                    WorkspaceAction("保存 Markdown 版本", enabled = state.selected != null, secondary = true) {
+                    WorkspaceAction("保存 Markdown 版本", enabled = state.selected != null, secondary = true, denied = store.lock(TeamAction.ARTIFACT)) {
                         val selected = state.selected ?: return@WorkspaceAction
                         sourceId = selected.id
                         title = selected.title
@@ -882,7 +1082,7 @@ fun ArtifactsPage() {
                         EditField("版本标题", title) { title = it }
                         NotesField("Markdown 正文", markdown, 24000) { markdown = it }
                         WorkspaceAction("保存版本", title.isNotBlank() && markdown.isNotBlank() &&
-                            state.nodes.any { it.id == sourceId }) {
+                            state.nodes.any { it.id == sourceId }, denied = store.lock(TeamAction.ARTIFACT)) {
                             sourceId?.let { store.saveArtifact(title, markdown, it) }
                             selectedVersion = store.state.artifacts.firstOrNull()?.id
                             writing = false

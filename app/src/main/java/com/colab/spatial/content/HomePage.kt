@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.colab.spatial.R
+import com.colab.spatial.data.TeamSettings
 import com.colab.spatial.data.WorkspaceStore
 import com.colab.spatial.ui.components.BrandIcon
 
@@ -38,6 +39,8 @@ private val homeProjects = List(3) {
 private const val SCREEN_WELCOME = 0
 private const val SCREEN_HOME = 1
 private const val SCREEN_GUIDED = 2
+private const val SCREEN_LOGIN = 3
+private const val SCREEN_ROOM = 4
 
 /** Root of the main window: welcome/login -> home -> My Flow guided questions. */
 @Composable
@@ -47,9 +50,34 @@ fun HomePage(onEnterProject: (String) -> Unit) {
     var pendingIdea by rememberSaveable { mutableStateOf("") }
     val store = WorkspaceStore.get(LocalContext.current)
     val openProject = { onEnterProject(Windows.Workbench) }
+    val signedIn = store.teamSettings.accountName.isNotBlank()
+    val pendingSession = store.pendingTeamSession
+    LaunchedEffect(screen, signedIn, pendingSession != null) {
+        if (screen == SCREEN_LOGIN && pendingSession != null) screen = SCREEN_ROOM
+        if (screen == SCREEN_ROOM && pendingSession == null) {
+            screen = if (signedIn) SCREEN_HOME else SCREEN_LOGIN
+            if (signedIn) onEnterProject(Windows.Canvas)
+        }
+    }
     DesignStage {
         when (screen) {
-            SCREEN_WELCOME -> WelcomeScreen(onEnter = { screen = SCREEN_HOME })
+            SCREEN_WELCOME -> WelcomeScreen(onEnter = { screen = if (signedIn) SCREEN_HOME else SCREEN_LOGIN })
+            SCREEN_LOGIN -> GlassPanel(660, 230, 600, 620, 32) {
+                ScrollBody(Modifier.at(702, 270, 516, 540)) {
+                    DText("团队账号", 24, bold = true)
+                    TeamLoginFields(store) {
+                        if (store.configureTeam(TeamSettings())) screen = SCREEN_HOME
+                    }
+                }
+            }
+            SCREEN_ROOM -> if (pendingSession != null) GlassPanel(660, 350, 600, 375, 32) {
+                Column(Modifier.at(702, 388, 516, 295), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    DText("加入协作房间", 24, bold = true)
+                    Caption(pendingSession.actorName)
+                    TeamRoomFields(store, pendingSession.roomId)
+                    WorkspaceAction("切换账号", enabled = !store.authBusy, secondary = true) { store.signOut() }
+                }
+            }
             SCREEN_GUIDED -> GuidedQuestionsScreen(onBack = { screen = SCREEN_HOME }, onFinish = {
                 if (pendingIdea.isNotBlank()) store.addIdea(pendingIdea, "")
                 pendingIdea = ""; screen = SCREEN_HOME; openProject()
@@ -104,13 +132,14 @@ private fun HomeScreen(tab: Int, onTab: (Int) -> Unit, openProject: () -> Unit, 
 
 @Composable
 fun AdminPill(modifier: Modifier) {
+    val role = workspaceStore().teamRole.label.substringAfter(' ')
     Row(modifier.glass(31, material = true), verticalAlignment = Alignment.CenterVertically) {
         Spacer(Modifier.width(12.dp))
         Box(Modifier.size(40.dp).clip(CircleShape).background(AvatarBlue), contentAlignment = Alignment.Center) {
-            DText("管", 13, bold = true)
+            DText(role.take(1), 13, bold = true)
         }
         Spacer(Modifier.width(10.dp))
-        DText("· 管理员", 18, bold = true)
+        DText("· $role", 18, bold = true)
     }
 }
 
