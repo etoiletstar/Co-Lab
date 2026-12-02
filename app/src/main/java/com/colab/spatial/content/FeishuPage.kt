@@ -1,279 +1,126 @@
 package com.colab.spatial.content
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.colab.spatial.data.*
-import com.colab.spatial.ui.components.BrandIcon
+import com.colab.spatial.ui.components.KindBadge
 import com.colab.spatial.ui.theme.CoLabPalette as Brand
-import com.pico.spatial.ui.design.*
-import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
-import kotlinx.coroutines.launch
 
-/**
- * 独立空间窗口：飞书协同（Windows.Feishu）
- * 100% 沿用 Co-Lab 原生 SpatialUI 组件体系，零侵入扩展：
- * - 同屏唤起飞书客户端 / 飞书会议 / 飞书云文档（共享空间下保留全部 Co-Lab 窗口）
- * - 一键将选中节点或整份项目共识推送为飞书群交互卡片（Webhook）
- * - 将飞书会议纪要/群聊讨论一键沉淀为世界画布节点
- */
 @Composable
 fun FeishuPage() {
     val context = LocalContext.current
-    val store = WorkspaceStore.get(context)
+    val store = workspaceStore()
     val state = store.state
-    val selected = state.selected
-    val navigator = LocalSpatialNavigator.current
-    val scope = rememberCoroutineScope()
-
     val saved = remember { FeishuBridge.loadSettings(context) }
-    var webhookUrl by rememberSaveable { mutableStateOf(saved.webhookUrl) }
-    var docOrMeetingUrl by rememberSaveable { mutableStateOf(saved.docOrMeetingUrl) }
-    var transcriptInput by rememberSaveable { mutableStateOf("") }
-    var statusMessage by remember { mutableStateOf("共享空间模式已就绪：唤起飞书时，工作台与世界画布全部保留") }
-    var isPushing by remember { mutableStateOf(false) }
+    var webhook by rememberSaveable { mutableStateOf(saved.webhookUrl) }
+    var groupLink by rememberSaveable { mutableStateOf(saved.docOrMeetingUrl) }
+    var configuring by rememberSaveable { mutableStateOf(saved.webhookUrl.isBlank()) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var filter by rememberSaveable { mutableIntStateOf(0) }
+    var notice by remember { mutableStateOf("") }
+    val settings = FeishuSettings(webhook.trim(), groupLink.trim().ifBlank { saved.docOrMeetingUrl })
+    val validLink = FeishuBridge.isWebLink(settings.docOrMeetingUrl)
+    val canSend = validLink && FeishuBridge.isWebhook(webhook)
+    val latestReceipts = state.receipts.distinctBy { it.key }.associateBy { it.key }
 
-    Column(Modifier.fillMaxSize()) {
-        TitleBar(title = {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                BrandIcon("chat.svg", tint = Brand.brandBlue)
-                Text("飞书协同", style = PicoTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+    val readyCount = state.nodes.count { !it.pending && it.kind in setOf(NodeKind.DECISION, NodeKind.TASK) }
+    val syncedCount = latestReceipts.values.count { it.status == DeliveryStatus.SYNCED }
+
+    WorkspacePage("飞书交付台", "chat.svg") {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            WorkspaceStatTile("$readyCount", "可交付共识", Brand.brandBlue, Modifier.weight(1f))
+            WorkspaceStatTile("$syncedCount", "已同步飞书", Brand.decisionInk, Modifier.weight(1f))
+            WorkspaceStatTile(if (canSend) "已连接" else "待配置", "Webhook", Brand.artifactInk, Modifier.weight(1f))
+        }
+        ActionRow {
+            WorkspaceAction("同屏打开飞书", icon = "arrow-expand.svg") {
+                notice = FeishuBridge.launchFeishuWindow(context, settings.docOrMeetingUrl)
             }
-        })
-
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(start = 24.dp, end = 24.dp, bottom = 20.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            Text(
-                text = "共享空间同屏协同 · 唤起飞书窗口、推送画布共识到飞书群、导入飞书会议纪要",
-                style = PicoTheme.typography.bodySmall,
-                color = PicoTheme.colorScheme.labelSecondary
-            )
-
-            // 状态反馈条
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Brand.blueSoft)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                BrandIcon("check.svg", Modifier.size(16.dp), tint = Brand.brandBlue)
-                Text(statusMessage, style = PicoTheme.typography.bodySmall, color = Brand.navy)
+            WorkspaceAction("外部浏览器", secondary = true) {
+                notice = FeishuBridge.openExternalBrowser(context, settings.docOrMeetingUrl)
             }
-
-            // 模块 1：同屏唤起飞书客户端 / 飞书会议 / 飞书云文档
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(PicoTheme.colorScheme.fillSecondary)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text("1. 同屏唤起飞书窗口（多窗口共存）", style = PicoTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                TextField(
-                    value = docOrMeetingUrl,
-                    onValueChange = { docOrMeetingUrl = it },
-                    modifier = Modifier.fillMaxWidth().testTag("飞书链接输入框"),
-                    placeholder = { Text("输入飞书会议链接或云文档 URL（留空则打开飞书）") }
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        onClick = {
-                            FeishuBridge.saveSettings(context, FeishuSettings(webhookUrl, docOrMeetingUrl))
-                            statusMessage = FeishuBridge.launchFeishuWindow(context, docOrMeetingUrl)
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Brand.brandBlue,
-                            contentColor = PicoTheme.colorScheme.labelPrimaryLight
-                        ),
-                        leadingIcon = { BrandIcon("arrow-expand.svg") }
-                    ) { Text("打开飞书会议 / 文档") }
-
-                    Button(
-                        onClick = {
-                            statusMessage = FeishuBridge.launchFeishuWindow(context, null)
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = PicoTheme.colorScheme.fillLight,
-                            contentColor = PicoTheme.colorScheme.labelPrimary
-                        )
-                    ) { Text("唤起飞书 App") }
+        }
+        if (notice.isNotBlank()) Caption(notice)
+        WorkspaceTabs(listOf("待发送", "回执"), tab) { tab = it }
+        if (store.persistenceMessage.contains("失败")) Caption(store.persistenceMessage)
+        ScrollBody(Modifier.weight(1f)) {
+            if (tab == 0) {
+                WorkspaceAction(if (configuring) "收起交付设置" else "交付设置", secondary = true) {
+                    configuring = !configuring
                 }
-            }
-
-            // 模块 2：推送 Co-Lab 画布共识到真实飞书群（Webhook）
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(PicoTheme.colorScheme.fillSecondary)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("2. 推送共识卡片到飞书群", style = PicoTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    Chip(label = { Text(selected?.let { "当前：${it.title.take(10)}" } ?: "整项目汇总") }, onClick = null)
+                if (configuring) {
+                    WorkspaceCard {
+                        EditField("群机器人 Webhook", webhook, 2048, secret = true) { webhook = it }
+                        EditField("飞书群或记录链接", groupLink, 2048) { groupLink = it }
+                        WorkspaceAction("保存交付设置", canSend, secondary = true) {
+                            FeishuBridge.saveSettings(context, settings)
+                            configuring = false
+                        }
+                        if (!canSend) Caption("填入有效的飞书群机器人 Webhook 和 HTTP(S) 群链接。")
+                    }
                 }
-                TextField(
-                    value = webhookUrl,
-                    onValueChange = { webhookUrl = it },
-                    modifier = Modifier.fillMaxWidth().testTag("飞书Webhook输入框"),
-                    placeholder = { Text("粘贴飞书群机器人 Webhook（https://open.feishu.cn/open-apis/bot/v2/hook/...）") }
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        enabled = !isPushing && selected != null,
-                        onClick = {
-                            val node = selected ?: return@Button
-                            FeishuBridge.saveSettings(context, FeishuSettings(webhookUrl, docOrMeetingUrl))
-                            isPushing = true
-                            statusMessage = "正在推送节点「${node.title}」到飞书群…"
-                            scope.launch {
-                                val md = buildString {
-                                    appendLine("**【${node.kind.label}】${node.title}**")
-                                    appendLine(node.body.ifBlank { "（暂无正文说明）" })
-                                    appendLine("作者：${node.author} ｜ 状态：${if (node.completed) "已完成" else if (node.pending) "待人工确认" else "进行中"}")
-                                    if (node.comments.isNotEmpty()) {
-                                        appendLine("\n**最新讨论：**")
-                                        node.comments.takeLast(3).forEach { c -> appendLine("- ${c.author}：${c.text}") }
-                                    }
-                                }
-                                val res = FeishuBridge.pushCardToFeishuGroup(
-                                    webhookUrl = webhookUrl,
-                                    title = "节点共识同步",
-                                    markdownContent = md,
-                                    projectSummary = "${state.nodes.size} 个画布节点 · ${state.completedTasks}/${state.taskCount} 任务完成"
-                                )
-                                statusMessage = res.message
-                                isPushing = false
+                WorkspaceTabs(listOf("全部", "决议", "任务"), filter) { filter = it }
+                val queue = state.nodes.filter { node ->
+                    !node.pending && node.kind in setOf(NodeKind.DECISION, NodeKind.TASK) &&
+                        (filter == 0 || node.kind == if (filter == 1) NodeKind.DECISION else NodeKind.TASK) &&
+                        latestReceipts[state.deliveryKey(node)]?.status !in
+                        setOf(DeliveryStatus.SENDING, DeliveryStatus.SYNCED, DeliveryStatus.UNKNOWN)
+                }
+                if (queue.isEmpty()) Caption("暂无符合筛选的待发送条目")
+                queue.forEach { node ->
+                    WorkspaceCard {
+                        KindBadge(node.kind)
+                        DText(node.title, 20, bold = true)
+                        FeishuBridge.deliveryFields(node).forEach { (name, value) -> Caption("$name · $value") }
+                        val first = latestReceipts[state.deliveryKey(node)]
+                        ActionRow {
+                            WorkspaceAction(if (first?.status == DeliveryStatus.FAILED) "重试发送" else "推送到飞书群",
+                                enabled = canSend, icon = "check.svg") {
+                                FeishuBridge.saveSettings(context, settings)
+                                store.deliver(node.id, settings)
+                                if (store.state.receipts.firstOrNull { it.key == state.deliveryKey(node) } != first) tab = 1
                             }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Brand.brandBlue,
-                            contentColor = PicoTheme.colorScheme.labelPrimaryLight
-                        ),
-                        leadingIcon = { BrandIcon("arrow-right.svg") }
-                    ) { Text(if (isPushing) "推送中…" else "推送选中节点") }
-
-                    Button(
-                        enabled = !isPushing,
-                        onClick = {
-                            FeishuBridge.saveSettings(context, FeishuSettings(webhookUrl, docOrMeetingUrl))
-                            isPushing = true
-                            statusMessage = "正在汇总整个项目共识并推送到飞书群…"
-                            scope.launch {
-                                val decisions = state.nodes.filter { it.kind == NodeKind.DECISION }
-                                val tasks = state.nodes.filter { it.kind == NodeKind.TASK }
-                                val md = buildString {
-                                    appendLine("**Co-Lab 空间项目进度同步**")
-                                    appendLine("共 ${state.nodes.size} 个节点，${decisions.size} 项已确认决策，${state.completedTasks}/${tasks.size} 项任务已完成。")
-                                    if (decisions.isNotEmpty()) {
-                                        appendLine("\n**核心共识：**")
-                                        decisions.take(4).forEach { appendLine("- ✅ ${it.title}") }
-                                    }
-                                    if (tasks.isNotEmpty()) {
-                                        appendLine("\n**行动任务：**")
-                                        tasks.take(4).forEach { appendLine("- ${if (it.completed) "☑" else "☐"} ${it.title}") }
-                                    }
-                                }
-                                val res = FeishuBridge.pushCardToFeishuGroup(
-                                    webhookUrl = webhookUrl,
-                                    title = "全项目共识与进度播报",
-                                    markdownContent = md,
-                                    projectSummary = "版本 v${state.revision}"
-                                )
-                                statusMessage = res.message
-                                isPushing = false
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = PicoTheme.colorScheme.fillLight,
-                            contentColor = PicoTheme.colorScheme.labelPrimary
-                        )
-                    ) { Text("推送整项目进度") }
+                            WorkspaceAction("回到画布", secondary = true) { store.locate(node.id) }
+                        }
+                    }
                 }
-            }
-
-            // 模块 3：飞书会议纪要 / 群聊讨论 → 一键沉淀到世界画布
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(PicoTheme.colorScheme.fillSecondary)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("3. 飞书会议纪要 → 沉淀到世界画布", style = PicoTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    Button(
-                        onClick = { transcriptInput = FeishuBridge.sampleFeishuTranscript },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = PicoTheme.colorScheme.fillLight,
-                            contentColor = PicoTheme.colorScheme.labelPrimary
-                        )
-                    ) { Text("填入示例纪要") }
+            } else {
+                ActionRow {
+                    WorkspaceAction("打开飞书 App", secondary = true) { notice = FeishuBridge.launchFeishuWindow(context, settings.docOrMeetingUrl) }
+                    WorkspaceAction("在外部浏览器打开", validLink, secondary = true) {
+                        notice = FeishuBridge.openExternalBrowser(context, settings.docOrMeetingUrl)
+                    }
                 }
-                TextField(
-                    value = transcriptInput,
-                    onValueChange = { transcriptInput = it },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp).testTag("飞书纪要输入框"),
-                    placeholder = { Text("粘贴飞书妙记或群聊讨论（每行一条，自动识别「决定/待办/建议」并生成画布节点）") }
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        enabled = transcriptInput.isNotBlank(),
-                        onClick = {
-                            val entries = FeishuBridge.parseFeishuTranscriptToNodes(transcriptInput)
-                            if (entries.isEmpty()) {
-                                statusMessage = "未识别到有效讨论内容，请每行输入至少 4 个字"
-                            } else {
-                                entries.forEach { entry ->
-                                    store.addIdea(entry.title, entry.body)
-                                    val newId = store.state.selectedId
-                                    when (entry.kind) {
-                                        NodeKind.DECISION -> store.confirm(newId)
-                                        NodeKind.TASK -> store.makeTask(newId)
-                                        else -> {}
-                                    }
-                                }
-                                transcriptInput = ""
-                                statusMessage = "已将飞书讨论提炼为 ${entries.size} 个新节点写入世界画布！"
-                                navigator.openWindowContainer(Windows.Canvas, tag = Windows.Canvas)
+                if (notice.isNotBlank()) Caption(notice)
+                if (state.receipts.isEmpty()) Caption("暂无交付回执")
+                state.receipts.forEach { receipt ->
+                    WorkspaceCard {
+                        DText(receipt.title, 20, bold = true)
+                        Caption("${receipt.status.label} · ${formatTime(receipt.at)}")
+                        Caption("交付编号 · ${receipt.key}")
+                        if (receipt.message.isNotBlank()) Caption(receipt.message)
+                        val current = latestReceipts[receipt.key] === receipt
+                        ActionRow {
+                            if (FeishuBridge.isWebLink(receipt.link)) WorkspaceAction("打开飞书群／记录", secondary = true) {
+                                notice = FeishuBridge.openExternalBrowser(context, receipt.link)
                             }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Brand.brandBlue,
-                            contentColor = PicoTheme.colorScheme.labelPrimaryLight
-                        ),
-                        leadingIcon = { BrandIcon("ai_stars.svg") }
-                    ) { Text("一键写入世界画布") }
+                            if (current && receipt.status == DeliveryStatus.FAILED) WorkspaceAction("查看待重试条目", secondary = true) {
+                                filter = 0
+                                tab = 0
+                            }
+                        }
+                        if (current && receipt.status == DeliveryStatus.UNKNOWN) {
+                            Caption("请先核对群内是否已有该交付编号。")
+                            ActionRow {
+                                WorkspaceAction("群内已收到", secondary = true) { store.resolveDelivery(receipt.key, true) }
+                                WorkspaceAction("核实未收到，允许重试", secondary = true) { store.resolveDelivery(receipt.key, false) }
+                            }
+                        }
+                    }
                 }
             }
         }

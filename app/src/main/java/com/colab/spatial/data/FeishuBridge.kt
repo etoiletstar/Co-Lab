@@ -17,7 +17,8 @@ data class FeishuSettings(
 
 data class FeishuPushResult(
     val success: Boolean,
-    val message: String
+    val message: String,
+    val uncertain: Boolean = false
 )
 
 data class ParsedFeishuEntry(
@@ -26,12 +27,7 @@ data class ParsedFeishuEntry(
     val kind: NodeKind
 )
 
-/**
- * 飞书双向空间协同桥接服务：
- * 1) 共享空间同屏唤起飞书 App / 飞书会议 / 飞书云文档（所有 Co-Lab 窗口保持可见）；
- * 2) 通过飞书自定义机器人 Webhook 实时推送 Co-Lab 画布节点/共识卡片到真实飞书群；
- * 3) 将飞书会议纪要 / 群聊讨论结构化拆解并写回 Co-Lab 空间画布。
- */
+/** Shared Space external intents and outbound Feishu card delivery. */
 object FeishuBridge {
     private const val PREF_NAME = "colab_feishu_v1"
     private const val KEY_WEBHOOK = "webhook_url"
@@ -56,46 +52,67 @@ object FeishuBridge {
             .apply()
     }
 
-    /**
-     * 在共享空间中唤起飞书客户端或系统浏览器窗口（使用 FLAG_ACTIVITY_NEW_TASK，保留全部 Co-Lab 窗口并排共存）
-     */
+    fun isWebLink(value: String): Boolean = runCatching {
+        val url = java.net.URI(value.trim())
+        url.scheme in setOf("http", "https") && !url.host.isNullOrBlank() && url.userInfo == null
+    }.getOrDefault(false)
+
+    fun openExternalBrowser(context: Context, rawUrl: String): String {
+        if (!isWebLink(rawUrl)) return "链接无效"
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl.trim())).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            selector = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_BROWSER)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (runCatching { context.startActivity(intent) }.isSuccess) "已请求打开外部浏览器"
+        else "本机未找到可用的浏览器"
+    }
+
     fun launchFeishuWindow(context: Context, targetUrl: String? = null): String {
-        val cleanUrl = targetUrl?.trim().orEmpty()
-        // 1. 若用户指定了具体的飞书云文档 / 飞书会议 URL，优先拉起系统浏览器或支持该 DeepLink 的飞书窗口
-        if (cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
-            val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse(cleanUrl)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
-            }
-            if (runCatching { context.startActivity(webIntent) }.isSuccess) {
-                return "已在空间旁打开飞书窗口（原有 Co-Lab 窗口全部保留）"
-            }
-        }
-
-        // 2. 尝试直接唤起本机已安装的飞书客户端（国内版 / 国际版）
         for (pkg in FEISHU_PACKAGES) {
-            val launch = context.packageManager.getLaunchIntentForPackage(pkg)
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
-                if (runCatching { context.startActivity(launch) }.isSuccess) {
-                    return "已同屏唤起飞书客户端，可在空间中与画布并排协作"
-                }
-            }
+            val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: continue
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { context.startActivity(intent) }.isSuccess) return "已请求打开飞书客户端"
         }
+        return openExternalBrowser(context, targetUrl ?: "https://www.feishu.cn/messenger/")
+    }
 
-        // 3. 兜底打开飞书网页版（模拟器/未装客户端时依然可无缝演示）
-        val fallback = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.feishu.cn/messenger/")).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
-        }
-        return if (runCatching { context.startActivity(fallback) }.isSuccess) {
-            "本机未安装飞书客户端，已为您同屏打开飞书网页版窗口"
-        } else {
-            "未检测到可用的飞书或浏览器应用"
+    // These field names can also map to an authenticated Bitable record writer.
+    fun deliveryFields(node: WorkspaceNode) = linkedMapOf(
+        "标题" to node.title, "负责人" to node.author.ifBlank { "待指定" },
+        "截止时间" to node.dueDate.ifBlank { "待确定" }, "来源节点 ID" to (node.parentId ?: node.id),
+        "交付节点 ID" to node.id
+    )
+
+    fun deliveryMarkdown(node: WorkspaceNode): String =
+        deliveryFields(node).entries.joinToString("\n") { (name, value) -> "**$name** · $value" } +
+            "\n\n" + node.body.take(2200)
+
+    fun isWebhook(value: String): Boolean = runCatching {
+        val uri = java.net.URI(value.trim())
+        uri.scheme == "https" && uri.host in setOf("open.feishu.cn", "open.larksuite.com") &&
+            uri.userInfo == null && uri.port in setOf(-1, 443) &&
+            uri.rawPath.startsWith("/open-apis/bot/v2/hook/") && uri.rawPath.substringAfterLast('/').isNotBlank()
+    }.getOrDefault(false)
+
+    internal fun webhookResult(http: Int, body: String): FeishuPushResult {
+        val code = runCatching {
+            JSONObject(body).let { response ->
+                if (response.has("code")) response.getInt("code")
+                else response.optInt("StatusCode", Int.MIN_VALUE)
+            }
+        }.getOrDefault(Int.MIN_VALUE)
+        return when {
+            http in 200..299 && code == 0 -> FeishuPushResult(true, "飞书已接受交互卡片")
+            http in 400..499 || (http in 200..299 && code != Int.MIN_VALUE) ->
+                FeishuPushResult(false, "飞书拒绝发送（HTTP $http，业务码 ${if (code == Int.MIN_VALUE) "未知" else code}）")
+            else -> FeishuPushResult(false, "飞书返回结果不明确，请核对群消息（HTTP $http）", uncertain = true)
         }
     }
 
-    /**
-     * 推送当前选中的节点或整份项目共识卡片到真实飞书群（自定义机器人 Webhook）
-     */
+    suspend fun deliverCard(settings: FeishuSettings, node: WorkspaceNode, key: String): FeishuPushResult =
+        pushCardToFeishuGroup(settings.webhookUrl, node.title, deliveryMarkdown(node), "交付编号 $key")
+
     suspend fun pushCardToFeishuGroup(
         webhookUrl: String,
         title: String,
@@ -103,7 +120,7 @@ object FeishuBridge {
         projectSummary: String
     ): FeishuPushResult = withContext(Dispatchers.IO) {
         val urlStr = webhookUrl.trim()
-        if (!urlStr.startsWith("https://open.feishu.cn/") && !urlStr.startsWith("https://open.larksuite.com/")) {
+        if (!isWebhook(urlStr)) {
             return@withContext FeishuPushResult(
                 success = false,
                 message = "请先填入有效的飞书群机器人 Webhook（以 https://open.feishu.cn/ 开头）"
@@ -145,25 +162,23 @@ object FeishuBridge {
 
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
+                instanceFollowRedirects = false
                 connectTimeout = 8000
                 readTimeout = 15000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
-            conn.outputStream.use { it.write(cardPayload.toString().toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val respBody = runCatching {
-                (if (code in 200..299) conn.inputStream else conn.errorStream)
-                    ?.bufferedReader()?.readText().orEmpty()
-            }.getOrDefault("")
-
-            if (code in 200..299 && !respBody.contains("\"code\":190")) {
-                FeishuPushResult(true, "已成功推送交互卡片到飞书群！")
-            } else {
-                FeishuPushResult(false, "飞书返回状态 $code：${respBody.take(80)}")
+            try {
+                conn.outputStream.use { it.write(cardPayload.toString().toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val response = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() }.orEmpty()
+                webhookResult(code, response)
+            } finally {
+                conn.disconnect()
             }
-        }.getOrElse { e ->
-            FeishuPushResult(false, "网络推送失败：${e.message ?: "请检查网络与 Webhook"}")
+        }.getOrElse {
+            FeishuPushResult(false, "连接中断，发送结果待核对。请检查群消息和网络。", uncertain = true)
         }
     }
 

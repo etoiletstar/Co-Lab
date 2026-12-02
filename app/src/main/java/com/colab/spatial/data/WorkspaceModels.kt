@@ -17,7 +17,10 @@ data class WorkspaceNode(
     val parentId: String? = null,
     val comments: List<NodeComment> = emptyList(),
     val pending: Boolean = false,
-    val completed: Boolean = false
+    val completed: Boolean = false,
+    val contentRevision: Int = 0,
+    val dueDate: String = "",
+    val note: String = ""
 )
 
 data class WorkspaceArtifact(
@@ -33,7 +36,16 @@ data class WorkspaceState(
     val selectedId: String = "idea-root",
     val nodes: List<WorkspaceNode> = emptyList(),
     val artifacts: List<WorkspaceArtifact> = emptyList(),
-    val activity: List<String> = emptyList()
+    val activity: List<String> = emptyList(),
+    val evidence: List<Evidence> = emptyList(),
+    val drafts: List<AgentDraft> = emptyList(),
+    val proposals: List<ReviewProposal> = emptyList(),
+    val inspected: Map<String, SourceSnapshot> = emptyMap(),
+    val runs: List<InspectionRun> = emptyList(),
+    val interval: InspectionInterval = InspectionInterval.FIVE,
+    val layout: SpaceLayout = SpaceLayout.COLLABORATION,
+    val pins: Map<Int, String> = emptyMap(),
+    val receipts: List<DeliveryReceipt> = emptyList()
 ) {
     val selected: WorkspaceNode? get() = nodes.firstOrNull { it.id == selectedId }
     val taskCount: Int get() = nodes.count { it.kind == NodeKind.TASK }
@@ -45,25 +57,30 @@ object WorkspaceOperations {
     fun select(state: WorkspaceState, id: String): WorkspaceState =
         if (state.nodes.any { it.id == id }) state.copy(selectedId = id) else state
 
-    fun addIdea(state: WorkspaceState, id: String, title: String, body: String): WorkspaceState {
+    fun addIdea(state: WorkspaceState, id: String, title: String, body: String,
+        sourceId: String? = state.selectedId, author: String = "我"): WorkspaceState {
         if (title.isBlank() || state.nodes.any { it.id == id }) return state
-        val freePosition = (0..6).flatMap { row -> (0..4).map { column -> 40f + column * 350f to 30f + row * 225f } }
-            .firstOrNull { (x, y) -> state.nodes.none { kotlin.math.abs(it.x - x) < 320f && kotlin.math.abs(it.y - y) < 180f } }
-            ?: (40f to 1380f)
+        val freePosition = freePosition(state.nodes.filter { !it.pending && it.kind != NodeKind.DECISION && it.kind != NodeKind.TASK })
         val node = WorkspaceNode(
             id = id, kind = NodeKind.IDEA, title = title.trim().take(120),
-            body = body.trim().take(12000), author = "我", x = freePosition.first,
-            y = freePosition.second, parentId = state.selectedId
+            body = body.trim().take(12000), author = author, x = freePosition.first,
+            y = freePosition.second, parentId = sourceId?.takeIf { source -> state.nodes.any { it.id == source } },
+            contentRevision = state.revision + 1
         )
         return changed(state.copy(nodes = state.nodes + node, selectedId = id), "新增观点：${node.title}")
     }
+
+    fun freePosition(nodes: List<WorkspaceNode>): Pair<Float, Float> =
+        generateSequence(0) { it + 1 }.map { index ->
+            40f + (index % 5) * 350f to 38f + (index / 5) * 225f
+        }.first { (x, y) -> nodes.none { kotlin.math.abs(it.x - x) < 320f && kotlin.math.abs(it.y - y) < 205f } }
 
     fun edit(state: WorkspaceState, id: String, title: String, body: String): WorkspaceState {
         if (title.isBlank()) return state
         val original = state.nodes.firstOrNull { it.id == id } ?: return state
         val edited = original.copy(title = title.trim().take(120), body = body.trim().take(12000))
         if (edited == original) return state
-        return changed(state.copy(nodes = state.nodes.map { if (it.id == id) edited else it }), "编辑节点：${edited.title}")
+        return changed(state.copy(nodes = state.nodes.map { if (it.id == id) edited.copy(contentRevision = state.revision + 1) else it }), "编辑节点：${edited.title}")
     }
 
     fun comment(state: WorkspaceState, nodeId: String, id: String, text: String, now: Long): WorkspaceState {
@@ -80,7 +97,7 @@ object WorkspaceOperations {
         val node = state.nodes.firstOrNull { it.id == nodeId } ?: return state
         if (node.kind == NodeKind.DECISION && !node.pending) return state
         return changed(state.copy(nodes = state.nodes.map {
-            if (it.id == nodeId) it.copy(kind = NodeKind.DECISION, pending = false) else it
+            if (it.id == nodeId) it.copy(kind = NodeKind.DECISION, pending = false, contentRevision = state.revision + 1) else it
         }), "人工确认决策：${node.title}")
     }
 
@@ -88,7 +105,7 @@ object WorkspaceOperations {
         val node = state.nodes.firstOrNull { it.id == nodeId } ?: return state
         if (node.kind == NodeKind.TASK) return state
         return changed(state.copy(nodes = state.nodes.map {
-            if (it.id == nodeId) it.copy(kind = NodeKind.TASK, pending = false, completed = false) else it
+            if (it.id == nodeId) it.copy(kind = NodeKind.TASK, pending = false, completed = false, contentRevision = state.revision + 1) else it
         }), "转为任务：${node.title}")
     }
 
@@ -99,10 +116,10 @@ object WorkspaceOperations {
         }), if (node.completed) "重新打开任务：${node.title}" else "完成任务：${node.title}")
     }
 
-    fun move(state: WorkspaceState, id: String, x: Float, y: Float): WorkspaceState {
+    fun move(state: WorkspaceState, id: String, x: Float, y: Float, maxY: Float = 1400f): WorkspaceState {
         if (!x.isFinite() || !y.isFinite()) return state
         return state.copy(nodes = state.nodes.map {
-            if (it.id == id) it.copy(x = x.coerceIn(0f, 1800f), y = y.coerceIn(0f, 1400f)) else it
+            if (it.id == id) it.copy(x = x.coerceIn(0f, 1800f), y = y.coerceIn(0f, maxY)) else it
         })
     }
 

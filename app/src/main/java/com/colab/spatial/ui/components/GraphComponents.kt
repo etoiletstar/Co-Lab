@@ -2,15 +2,17 @@ package com.colab.spatial.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -31,20 +33,42 @@ fun GraphNode(
     node: WorkspaceNode,
     isSelected: Boolean,
     onSelect: () -> Unit,
-    onDragStart: () -> Unit,
+    onDragStart: (Offset) -> Unit,
     onDrag: (Offset) -> Unit,
     onDragEnd: () -> Unit,
+    onDragCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Box(modifier.clip(RoundedCornerShape(16.dp))
+    var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val start by rememberUpdatedState(onDragStart)
+    val move by rememberUpdatedState(onDrag)
+    val end by rememberUpdatedState(onDragEnd)
+    val cancel by rememberUpdatedState(onDragCancel)
+    fun rootPosition(position: Offset): Offset? =
+        coordinates?.takeIf { it.isAttached }?.localToRoot(position)?.takeIf { it.x.isFinite() && it.y.isFinite() }
+
+    Box(modifier.onGloballyPositioned { coordinates = it }.clip(RoundedCornerShape(16.dp))
         // design-style: design-surface graph-node
         .background(Brand.paper).spatialHoverEffect()
         .pointerInput(node.id) {
-            detectDragGesturesAfterLongPress(onDragStart = { onDragStart() }, onDragEnd = onDragEnd, onDragCancel = onDragEnd) { change, delta ->
-                change.consume(); onDrag(delta)
+            var currentRoot = Offset.Zero
+            detectDragGestures(
+                onDragStart = { at ->
+                    val root = rootPosition(at)
+                    if (root != null) {
+                        currentRoot = root
+                        start(root)
+                    }
+                },
+                onDragEnd = { end() },
+                onDragCancel = { cancel() }
+            ) { change, dragAmount ->
+                currentRoot += dragAmount
+                move(currentRoot)
+                change.consume()
             }
         }
-        .clickable(role = Role.Button, onClickLabel = "打开节点讨论", onClick = onSelect)
+        .clickable(role = Role.Button, onClickLabel = "打开节点", onClick = onSelect)
         .semantics(mergeDescendants = true) {
             contentDescription = "${node.kind.label}：${node.title}${if (isSelected) "，已选中" else ""}"
             selected = isSelected

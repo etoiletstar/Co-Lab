@@ -25,7 +25,6 @@ import androidx.compose.ui.unit.sp
 import com.colab.spatial.R
 import com.colab.spatial.data.WorkspaceStore
 import com.colab.spatial.ui.components.BrandIcon
-import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 
 /** Static sample content from the home design (single-user prototype, no backend). */
 private data class HomeProject(val status: String, val title: String, val summary: String, val presence: String)
@@ -42,16 +41,12 @@ private const val SCREEN_GUIDED = 2
 
 /** Root of the main window: welcome/login -> home -> My Flow guided questions. */
 @Composable
-fun HomePage() {
+fun HomePage(onEnterProject: (String) -> Unit) {
     var screen by rememberSaveable { mutableIntStateOf(SCREEN_WELCOME) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var pendingIdea by rememberSaveable { mutableStateOf("") }
-    val navigator = LocalSpatialNavigator.current
     val store = WorkspaceStore.get(LocalContext.current)
-    val openProject = {
-        navigator.openWindowContainer(Windows.Canvas, tag = Windows.Canvas)
-        navigator.openWindowContainer(Windows.Details, tag = Windows.Details)
-    }
+    val openProject = { onEnterProject(Windows.Workbench) }
     DesignStage {
         when (screen) {
             SCREEN_WELCOME -> WelcomeScreen(onEnter = { screen = SCREEN_HOME })
@@ -61,11 +56,26 @@ fun HomePage() {
             })
             else -> HomeScreen(tab, { tab = it }, openProject,
                 onExplore = { text -> pendingIdea = text; screen = SCREEN_GUIDED },
-                onAgent = { navigator.openWindowContainer(Windows.Assistant, tag = Windows.Assistant) },
-                onSendIdea = { text -> store.addIdea(text, ""); openProject() },
-                onFeishu = { navigator.openWindowContainer(Windows.Feishu, tag = Windows.Feishu) },
-                onCanvas = { navigator.openWindowContainer(Windows.Canvas, tag = Windows.Canvas) })
+                onAgent = { onEnterProject(Windows.Assistant) },
+                onSendIdea = { text -> store.addDraft("我", text, store.state.selected); openProject() },
+                onFeishu = { onEnterProject(Windows.Feishu) },
+                onCanvas = { onEnterProject(Windows.Canvas) })
         }
+    }
+}
+
+@Composable
+fun ProjectWorkspaceChrome(
+    onReturnHome: () -> Unit,
+    onSendIdea: (String) -> Unit,
+    onOpenFeishu: () -> Unit,
+    onOpenCanvas: () -> Unit
+) {
+    DesignStage {
+        AdminPill(Modifier.at(243, 86, 150, 62))
+        HomeTabs(selected = 1, onSelect = { idx -> if (idx == 0) onReturnHome() }, modifier = Modifier.at(740, 86, 439, 62))
+        TeamPill(Modifier.at(1463, 86, 214, 62), onOpenCanvas)
+        ChatWorkspaceScreen(onSendIdea = onSendIdea, onOpenFeishu = onOpenFeishu, onOpenCanvas = onOpenCanvas)
     }
 }
 
