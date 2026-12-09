@@ -7,13 +7,15 @@ import com.colab.spatial.data.NodeKind
 
 /** App-owned colors from the supplied brand posters and original tokens.css/styles.css. */
 object CoLabPalette {
+    val workspaceSurface = Color(0x30F4F6FA)
+    val workspaceInk = Color(0xFF233047)
     val navy = Color(0xFF101B2E) // design-style: fixed-figma-color supplied brand poster, bounded hero
     val navySoft = Color(0xFF24364F) // design-style: fixed-figma-color supplied brand poster, hero gradient
     val brandBlue = Color(0xFF3B72FF) // design-style: fixed-figma-color original tokens.css primary
     val collabGreen = Color(0xFF43CF7C) // design-style: fixed-figma-color original tokens.css collab
     val blueSoft = Color(0xFFEEF3FF) // design-style: fixed-figma-color original tokens.css primary-light
-    val canvas: Color @Composable get() = PicoTheme.colorScheme.fillLight
-    val paper: Color @Composable get() = PicoTheme.colorScheme.fillSecondary
+    val canvas = Color(0xFFF2F5FA)
+    val paper = Color(0x66FFFFFF)
     val ink: Color @Composable get() = PicoTheme.colorScheme.labelPrimary
     val muted: Color @Composable get() = PicoTheme.colorScheme.labelSecondary
     val grid: Color @Composable get() = PicoTheme.colorScheme.dividerLine

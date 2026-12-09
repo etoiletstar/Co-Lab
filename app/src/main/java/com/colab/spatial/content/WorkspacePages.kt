@@ -84,8 +84,8 @@ internal fun WorkspaceStatTile(value: String, label: String, accent: Color, modi
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        DText(value, 20, bold = true, color = Color.White)
-        DText(label, 12, alpha = 0.78f, color = Color.White)
+        DText(value, 20, bold = true, color = Brand.workspaceInk)
+        DText(label, 12, alpha = 0.78f, color = Brand.workspaceInk)
     }
 }
 
@@ -109,7 +109,7 @@ internal fun WorkspacePage(
         Column(
             Modifier.weight(1f)
                 .padding(horizontal = 18.dp, vertical = 8.dp)
-                .glass(26, fill = Color(0xCC11192B))
+                .glass(26, fill = Brand.workspaceSurface, material = true)
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -157,7 +157,7 @@ internal fun ScrollBody(modifier: Modifier = Modifier, content: @Composable Colu
 
 @Composable
 internal fun WorkspaceCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
-    Column(modifier.fillMaxWidth().glass(18, CardFill).padding(14.dp),
+    Column(modifier.fillMaxWidth().glass(18, Brand.paper).padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
 }
 
@@ -428,7 +428,6 @@ fun CanvasPage(
     val vertical = rememberScrollState()
     val density = LocalDensity.current.density
     val gridColor = Brand.grid
-    val canvasBackdrop = if (Brand.ink.luminance() > 0.5f) Brand.navy else Brand.blueSoft
     var adding by rememberSaveable { mutableStateOf(false) }
     var editing by rememberSaveable { mutableStateOf(true) }
     var title by rememberSaveable { mutableStateOf("") }
@@ -501,8 +500,8 @@ fun CanvasPage(
     val selected = state.selected
     WorkspacePage(
         "世界画布", "Branch.svg",
-        // design-style: opaque-root. The launcher manifest disables the native material.
-        Modifier.fillMaxSize().background(canvasBackdrop)
+        // Share the native window material with the surrounding workspace panels.
+        Modifier.fillMaxSize()
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(Modifier.weight(1f)) {
@@ -522,7 +521,7 @@ fun CanvasPage(
             Box(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(20.dp))) {
                 Box(Modifier.fillMaxSize()
                     // design-style: design-surface canvas-workarea
-                    .background(Brand.canvas).verticalScroll(vertical).horizontalScroll(horizontal)) {
+                    .verticalScroll(vertical).horizontalScroll(horizontal)) {
                     Box(Modifier.size(2140.dp, worldHeight.dp)) {
                         Canvas(Modifier.fillMaxSize()) {
                             val first = (vertical.value / (24 * density)).toInt().coerceAtLeast(0)
@@ -588,12 +587,12 @@ fun CanvasPage(
                     }
                 }
                 if (query.isNotBlank() && renderNodes.isEmpty()) {
-                    Box(Modifier.align(Alignment.Center).glass(18, CardFill).padding(16.dp)) { DText("没有找到匹配的节点", 18) }
+                    Box(Modifier.align(Alignment.Center).glass(18, Brand.paper).padding(16.dp)) { DText("没有找到匹配的节点", 18, color = Brand.workspaceInk) }
                 }
                 Column(
                     Modifier.align(Alignment.BottomEnd).padding(16.dp)
                         .onGloballyPositioned { dropArea = it.boundsInRoot() }
-                        .glass(20, if (overDropArea) Brand.brandBlue else CardFill)
+                        .glass(20, if (overDropArea) Brand.brandBlue else Brand.paper)
                         .clickable { selected?.let { pinNode(it.id) } }
                         .widthIn(min = 240.dp).padding(horizontal = 18.dp, vertical = 14.dp)
                         .testTag("MR 便笺投放区"),
@@ -607,7 +606,7 @@ fun CanvasPage(
                 key(selected.id) {
                     val panel = Modifier.width(380.dp).fillMaxHeight()
                     if (selected.pending) {
-                        ScrollBody(panel.glass(18, CardFill).padding(12.dp)) {
+                        ScrollBody(panel.glass(18, Brand.paper).padding(12.dp)) {
                             val status = reviewById[selected.id]?.status ?: ReviewStatus.PENDING
                             WorkspaceAction("收起节点详情", secondary = true) { editing = false }
                             Caption(status.label)
@@ -675,7 +674,7 @@ private fun CanvasNodeEditor(node: WorkspaceNode, store: WorkspaceStore, modifie
     var createTask by rememberSaveable { mutableStateOf(false) }
     var taskTitle by rememberSaveable { mutableStateOf("") }
     val navigator = LocalSpatialNavigator.current
-    ScrollBody(modifier.glass(18, CardFill).padding(12.dp)) {
+    ScrollBody(modifier.glass(18, Brand.paper).padding(12.dp)) {
         ActionRow {
             KindBadge(node.kind)
             WorkspaceAction("收起节点详情", secondary = true, onClick = onClose)

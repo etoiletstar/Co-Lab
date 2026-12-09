@@ -61,14 +61,12 @@ fun HomePage(onEnterProject: (String) -> Unit) {
     }
     DesignStage {
         when (screen) {
-            SCREEN_WELCOME -> WelcomeScreen(onEnter = { screen = if (signedIn) SCREEN_HOME else SCREEN_LOGIN })
-            SCREEN_LOGIN -> GlassPanel(660, 230, 600, 620, 32) {
-                ScrollBody(Modifier.at(702, 270, 516, 540)) {
-                    DText("团队账号", 24, bold = true)
-                    TeamLoginFields(store) {
-                        if (store.configureTeam(TeamSettings())) screen = SCREEN_HOME
-                    }
-                }
+            SCREEN_WELCOME -> WelcomeScreen(
+                onTeamLogin     = { screen = SCREEN_LOGIN },
+                onPersonalLogin = { screen = SCREEN_LOGIN }
+            )
+            SCREEN_LOGIN -> LoginScreen(store) {
+                if (store.configureTeam(TeamSettings())) screen = SCREEN_HOME
             }
             SCREEN_ROOM -> if (pendingSession != null) GlassPanel(660, 350, 600, 375, 32) {
                 Column(Modifier.at(702, 388, 516, 295), verticalArrangement = Arrangement.spacedBy(12.dp)) {
