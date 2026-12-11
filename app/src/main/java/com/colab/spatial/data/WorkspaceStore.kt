@@ -27,8 +27,51 @@ class WorkspaceStore(
     private val sendCard: suspend (FeishuSettings, WorkspaceNode, String) -> FeishuPushResult = FeishuBridge::deliverCard,
     private val waitForInspection: suspend (Long) -> Unit = { delay(it) },
     private val teamStorage: TeamStorage? = null,
-    private val teamRemote: TeamRemote = RemoteSyncClient()
+    private val teamRemote: TeamRemote = RemoteSyncClient(),
+    private val ecnuPreferences: android.content.SharedPreferences? = null
 ) {
+    private var ecnuKey by mutableStateOf(ecnuPreferences?.getString("ECNU_API_KEY", "").orEmpty())
+    val ecnuConfigured: Boolean get() = ecnuKey.isNotBlank()
+    var inspectionSummary by mutableStateOf("")
+        private set
+    private var inspectionRequest = 0
+    var agentStatus by mutableStateOf("")
+        private set
+
+    var ecnuFeedback by mutableStateOf("")
+        private set
+    var ecnuTesting by mutableStateOf(false)
+        private set
+
+    fun saveEcnuKey(value: String): Boolean {
+        val key = value.trim()
+        if (ecnuPreferences?.edit()?.putString("ECNU_API_KEY", key)?.commit() != true) {
+            ecnuFeedback = "密钥保存失败，请重试。"
+            return false
+        }
+        ecnuKey = key
+        ecnuFeedback = if (key.isBlank()) "ECNU 密钥已清除。" else "ECNU 密钥已保存。"
+        return true
+    }
+
+    fun testEcnu() {
+        val key = ecnuKey
+        val appScope = scope ?: return
+        if (key.isBlank() || ecnuTesting) return
+        ecnuTesting = true
+        ecnuFeedback = "正在测试两个模型…"
+        appScope.launch {
+            try {
+                ecnuFeedback = listOf("ecnu-plus", "ecnu-max").map { model ->
+                    val reply = EcnuClient.complete(key, model, "只回复 OK。", "连接测试")
+                    if (reply == null) "$model 未返回结果" else "$model 测试通过"
+                }.joinToString(" · ")
+            } finally {
+                ecnuTesting = false
+            }
+        }
+    }
+
     var persistenceMessage by mutableStateOf("已保存在本机 · 单人模式")
         private set
     var state by mutableStateOf(runCatching { repository.load() ?: WorkspaceSeed.create() }.getOrElse {
@@ -131,7 +174,10 @@ class WorkspaceStore(
             authMessage = "注册需要至少 3 位账号和 12 位密码。"
             return
         }
-        val appScope = scope ?: return
+        val appScope = scope ?: run {
+            authMessage = "登录服务尚未就绪，请重试。"
+            return
+        }
         authBusy = true
         appScope.launch {
             try {
@@ -428,6 +474,75 @@ class WorkspaceStore(
     fun addIdea(title: String, body: String) = update(action = TeamAction.CREATE) {
         WorkspaceOperations.addIdea(it, id(), title, body, author = teamSettings.actorName, createdBy = teamSettings.actorName)
     }
+    val campusDemoNodeCount: Int
+        get() = state.nodes.count { it.id.startsWith("demo-campus-") }
+
+    fun loadCampusDemo() {
+        val rootId = "demo-campus-guide"
+        val rows = listOf(
+            Triple("demo-campus-interview", "新生访谈摘录", "模拟访谈：第一次来校找不到报到点，到达后才发现忘带材料。希望引导页标明补领位置。"),
+            Triple("demo-campus-notice", "报到地点", "模拟教务通知：普通新生统一在体育馆报到。"),
+            Triple("demo-campus-volunteer", "报到地点", "模拟志愿者旧手册：普通新生统一在学生活动中心报到。"),
+            Triple("demo-campus-access", "无台阶路线待核实", "南门至体育馆直达线路经过台阶。待实测东侧坡道坡度、入口宽度和开放时间。"),
+            Triple("demo-campus-materials", "材料补领指引", "在报到页突出身份证、录取通知书和材料补领处。志愿者需确认体育馆服务台开放时间。"),
+            Triple("demo-campus-pilot", "现场试点验收", "周五由 3 名志愿者试走。验收：5 分钟内找到报到点，所有人都能说出材料补领位置。"),
+            Triple("demo-campus-delivery", "交付清单", "产品组更新路线卡片，志愿者组核验入口，现场负责人确认决议后发到飞书群。")
+        )
+        update(action = TeamAction.CREATE) { current ->
+            val actor = teamSettings.actorName
+            val root = WorkspaceOperations.addIdea(current, rootId, "新生报到路线",
+                "演示资料。目标：从南门找到报到点、材料补领处和宿舍服务台。首版提供步行路线和无台阶备选路线。",
+                sourceId = null, author = actor, createdBy = actor)
+            val withNodes = rows.fold(root) { workspace, (nodeId, title, body) ->
+                val parentId = when (nodeId) {
+                    "demo-campus-materials" -> "demo-campus-interview"
+                    "demo-campus-pilot" -> "demo-campus-access"
+                    "demo-campus-delivery" -> "demo-campus-pilot"
+                    else -> rootId
+                }
+                WorkspaceOperations.addIdea(workspace, nodeId, title, body, sourceId = parentId,
+                    author = actor, createdBy = actor)
+            }
+            if (!can(TeamAction.EVIDENCE)) return@update withNodes
+            val evidence = listOf(
+                Evidence("demo-campus-evidence-interview", "模拟新生访谈纪要",
+                    "受访者 A：报到前不知道要带什么。受访者 B：绕了两圈才找到服务台。", nodeIds = listOf(rootId, "demo-campus-interview", "demo-campus-materials")),
+                Evidence("demo-campus-evidence-notice", "模拟教务通知 · 本学期",
+                    "本学期普通新生统一前往体育馆报到。演示时以这份资料为准。", nodeIds = listOf("demo-campus-notice")),
+                Evidence("demo-campus-evidence-volunteer", "模拟志愿者手册 · 上学期",
+                    "旧手册列出的报到点为学生活动中心，待更新后再发给志愿者。", nodeIds = listOf("demo-campus-volunteer")),
+                Evidence("demo-campus-evidence-pilot", "试点验收表",
+                    "记录到达用时、是否找到材料补领处、是否遇到台阶，以及下一步负责人。", nodeIds = listOf("demo-campus-pilot", "demo-campus-delivery"))
+            ).filter { sample -> withNodes.evidence.none { it.id == sample.id } }
+            val withEvidence = if (evidence.isEmpty()) withNodes else withNodes.copy(
+                revision = withNodes.revision + 1, evidence = withNodes.evidence + evidence)
+            val outlineId = "demo-campus-outline"
+            if (!can(TeamAction.ARTIFACT) || withEvidence.artifacts.any { it.id == outlineId }) return@update withEvidence
+            val outline = WorkspaceArtifact(outlineId, "校园导览 · 试点执行大纲", """
+                # 校园导览试点
+                ## 目标
+                从南门到报到点，沿途给出材料补领、无台阶入口和求助信息。
+                ## 首版范围
+                1. 南门至体育馆的步行指引。
+                2. 东侧坡道的无台阶备选路线。
+                3. 体育馆服务台、材料清单和补领位置。
+                ## 待确认
+                旧志愿者手册与本学期教务通知的报到地点冲突。先核对来源，再更新路线。
+                ## 分工
+                产品组更新路线卡，志愿者实测入口，现场负责人确认并发飞书。
+                ## 验收
+                三名志愿者从南门出发，五分钟内找到报到点，并能指出材料补领处。
+            """.trimIndent(), rootId, now())
+            withEvidence.copy(revision = withEvidence.revision + 1, artifacts = withEvidence.artifacts + outline)
+        }
+        if (state.nodes.any { it.id == rootId }) locate(rootId)
+    }
+
+    fun addChildIdea(parentId: String, title: String, body: String) = update(action = TeamAction.CREATE) { current ->
+        if (current.nodes.none { it.id == parentId && !it.pending }) return@update current
+        WorkspaceOperations.addIdea(current, id(), title, body, sourceId = parentId,
+            author = teamSettings.actorName, createdBy = teamSettings.actorName)
+    }
     fun edit(id: String, title: String, body: String) = update(action = TeamAction.EDIT, nodeId = id) { WorkspaceOperations.edit(it, id, title, body) }
     fun comment(nodeId: String, text: String) = update { WorkspaceOperations.comment(it, nodeId, id(), text, now(), teamSettings.actorName) }
     fun editPinNote(id: String, note: String) = update(action = TeamAction.EDIT, nodeId = id) { current ->
@@ -499,6 +614,37 @@ class WorkspaceStore(
             drafts = listOf(AgentDraft(id(), agent, title, body, source?.id)) + current.drafts)
     }
 
+    fun askAgent(agent: String, text: String, source: WorkspaceNode?) {
+        val prompt = text.trim().take(4000)
+        if (prompt.isBlank() || !requirePermission(TeamAction.CREATE)) return
+        val key = ecnuKey
+        val appScope = scope
+        if (key.isBlank() || appScope == null) {
+            agentStatus = "本地规则 · ECNU 未配置"
+            addDraft(agent, prompt, source)
+            return
+        }
+        val roomGeneration = generation
+        agentStatus = "ECNU 正在生成…"
+        appScope.launch {
+            val input = if (source == null) prompt else "$prompt\n画布参考：${source.title}\n${source.body.take(3000)}"
+            val instructions = if (agent == "青柠") "你是设计助手青柠，给出可验证的设计建议。"
+                else "你是协作助手海盐，给出简明的分工和交付建议。"
+            val reply = EcnuClient.complete(key, "ecnu-plus", instructions, input)
+            if (roomGeneration != generation) return@launch
+            if (reply == null) {
+                agentStatus = "ECNU 未返回结果，已使用本地规则"
+                addDraft(agent, prompt, source)
+            } else {
+                agentStatus = "ECNU · ecnu-plus"
+                update(action = TeamAction.CREATE) { current ->
+                    val draft = AgentDraft(id(), agent, prompt.lineSequence().first().take(120), reply, source?.id)
+                    current.copy(revision = current.revision + 1, drafts = listOf(draft) + current.drafts)
+                }
+            }
+        }
+    }
+
     fun adoptDraft(id: String) = update(action = TeamAction.CREATE) { current ->
         val draft = current.drafts.firstOrNull { it.id == id } ?: return@update current
         WorkspaceOperations.addIdea(current, this.id(), draft.title, draft.body, draft.sourceNodeId, draft.agent, teamSettings.actorName)
@@ -541,7 +687,25 @@ class WorkspaceStore(
 
     fun inspect() {
         if (!requirePermission(TeamAction.INSPECT)) return
+        val changes = WorkspaceReview.diff(state)
+        val key = ecnuKey
+        val request = ++inspectionRequest
+        val roomGeneration = generation
+        inspectionSummary = ""
         update(recordUndo = false) { WorkspaceReview.inspect(it, now(), ::id) }
+        if (changes.isNotEmpty() && key.isNotBlank()) {
+            val input = changes.take(12).joinToString("\n") { change ->
+                "${change.kind} ${change.before?.title.orEmpty()} → ${change.after?.title.orEmpty()}" +
+                    "\n${change.before?.body.orEmpty().take(300)} → ${change.after?.body.orEmpty().take(300)}"
+            }
+            scope?.launch {
+                val reply = EcnuClient.complete(key, "ecnu-max",
+                    "用中文摘要变更，指出潜在冲突或漏项。仅根据给定证据，不宣布决议。", input)
+                if (request == inspectionRequest && roomGeneration == generation) {
+                    inspectionSummary = reply ?: "ECNU 未返回摘要，已保留本地巡检结果。"
+                }
+            }
+        }
         schedule()
     }
 
@@ -667,7 +831,8 @@ class WorkspaceStore(
         @Volatile private var instance: WorkspaceStore? = null
         fun get(context: Context): WorkspaceStore = instance ?: synchronized(this) {
             instance ?: WorkspaceStore(LocalWorkspaceRepository(context), CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
-                teamStorage = LocalTeamStorage(context))
+                teamStorage = LocalTeamStorage(context),
+                ecnuPreferences = context.getSharedPreferences("colab_ecnu", Context.MODE_PRIVATE))
                 .also { instance = it }
         }
     }

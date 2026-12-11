@@ -183,6 +183,8 @@ class RemoteSyncClient : TeamRemote {
                     status == 404 && payload == null && json?.optString("message") == "room_not_found" -> null
                     status == 404 && path.endsWith("/join") ->
                         throw SyncRejected(json?.optString("message") ?: "房间不存在，请核对房间号")
+                    status == 401 && path == "/api/auth/login" ->
+                        throw SyncRejected("账号或密码错误，请核对后重试。")
                     status == 401 || status == 403 -> throw SyncRejected(json?.optString("message")?.takeIf { it.isNotBlank() } ?: "权限不足")
                     status == 429 -> throw SyncRejected("操作过于频繁，请稍后重试")
                     status == 404 && path == "/api/auth/login" -> throw SyncRejected("当前服务器未启用账号登录")

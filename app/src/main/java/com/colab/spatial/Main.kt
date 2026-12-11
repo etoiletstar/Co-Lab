@@ -21,6 +21,7 @@ fun mainApp(scope: SpatialAppScope) = with(scope) {
             val navigator = LocalSpatialNavigator.current
             val homeState = rememberSaveableStateHolder()
             var inProject by rememberSaveable { mutableStateOf(false) }
+            var exampleIndex by rememberSaveable { mutableIntStateOf(-1) }
             var showCanvasInCenter by rememberSaveable { mutableStateOf(false) }
             var arrangement by remember { mutableIntStateOf(0) }
             var arranging by remember { mutableStateOf(false) }
@@ -70,8 +71,10 @@ fun mainApp(scope: SpatialAppScope) = with(scope) {
                     )
                 } else {
                     ProjectWorkspaceChrome(
+                        exampleIndex = exampleIndex,
                         onReturnHome = { inProject = false },
                         onSendIdea = { text ->
+                            store.askAgent("海盐", text, store.state.selected)
                             store.addIdea(text.take(40), text)
                             showCanvasInCenter = true
                         },
@@ -79,13 +82,24 @@ fun mainApp(scope: SpatialAppScope) = with(scope) {
                             navigator.openWindowContainer(Windows.Feishu, tag = Windows.Feishu)
                         },
                         onOpenCanvas = {
+                            if (exampleIndex == 0 && store.campusDemoNodeCount > 0) {
+                                store.locate("demo-campus-guide")
+                            }
                             showCanvasInCenter = true
                         }
                     )
                 }
             } else {
                 homeState.SaveableStateProvider("project-list") {
-                    HomePage(onEnterProject = { window ->
+                    HomePage(onEnterExample = { index ->
+                        exampleIndex = index
+                        if (index == 0) store.loadCampusDemo()
+                        store.prepareProject(false)
+                        showCanvasInCenter = false
+                        arrangement = 0
+                        inProject = true
+                    }, onEnterProject = { window ->
+                        exampleIndex = -1
                         store.prepareProject(window == Windows.Assistant)
                         showCanvasInCenter = (window == Windows.Canvas)
                         arrangement = 0

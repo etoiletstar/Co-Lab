@@ -23,18 +23,34 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.colab.spatial.R
+import com.colab.spatial.data.TeamAction
 import com.colab.spatial.data.TeamSettings
 import com.colab.spatial.data.WorkspaceStore
 import com.colab.spatial.ui.components.BrandIcon
 
-/** Static sample content from the home design (single-user prototype, no backend). */
-private data class HomeProject(val status: String, val title: String, val summary: String, val presence: String)
+private data class HomeProject(
+    val status: String,
+    val title: String,
+    val summary: String,
+    val idea: String,
+    val proposal: String,
+    val decision: String
+)
 
-private val homeProjects = List(3) {
-    HomeProject("推进中", "AI 校园导览助手",
-        "把校园地图、课程信息与真实经验整理合成一个可以对话的导览助手，先服务本校新生，再考虑开放给其他高校。",
-        "陈野等 在线")
-}
+private val homeProjects = listOf(
+    HomeProject("推进中", "AI 校园导览助手", "为新生提供校园路线与办事指引。",
+        "新生常找不到报到点和宿舍服务台。",
+        "先做从校门到报到点的步行指引，标出补领材料的位置。",
+        "首版覆盖三个报到点，由志愿者实地走查。"),
+    HomeProject("待评审", "校园二手交换站", "让闲置教材和宿舍用品在校内流通。",
+        "毕业季闲置物品集中出现，但约线下交接很费时间。",
+        "按教材、生活用品、电子设备分类，统一使用校内交接点。",
+        "首轮只开放教材交换，收集一周的成交和取消记录。"),
+    HomeProject("试点中", "社区无障碍地图", "记录哪些路线适合轮椅和婴儿车通行。",
+        "地图有道路信息，但缺少坡道、台阶和可用入口的细节。",
+        "为入口记录坡度、门槛和现场照片，注明测量日期。",
+        "先验证社区中心到地铁站的两条路线。")
+)
 
 private const val SCREEN_WELCOME = 0
 private const val SCREEN_HOME = 1
@@ -44,7 +60,7 @@ private const val SCREEN_ROOM = 4
 
 /** Root of the main window: welcome/login -> home -> My Flow guided questions. */
 @Composable
-fun HomePage(onEnterProject: (String) -> Unit) {
+fun HomePage(onEnterExample: (Int) -> Unit, onEnterProject: (String) -> Unit) {
     var screen by rememberSaveable { mutableIntStateOf(SCREEN_WELCOME) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var pendingIdea by rememberSaveable { mutableStateOf("") }
@@ -53,7 +69,10 @@ fun HomePage(onEnterProject: (String) -> Unit) {
     val signedIn = store.teamSettings.accountName.isNotBlank()
     val pendingSession = store.pendingTeamSession
     LaunchedEffect(screen, signedIn, pendingSession != null) {
-        if (screen == SCREEN_LOGIN && pendingSession != null) screen = SCREEN_ROOM
+        if (screen == SCREEN_LOGIN) {
+            if (pendingSession != null) screen = SCREEN_ROOM
+            else if (signedIn) screen = SCREEN_HOME
+        }
         if (screen == SCREEN_ROOM && pendingSession == null) {
             screen = if (signedIn) SCREEN_HOME else SCREEN_LOGIN
             if (signedIn) onEnterProject(Windows.Canvas)
@@ -62,8 +81,8 @@ fun HomePage(onEnterProject: (String) -> Unit) {
     DesignStage {
         when (screen) {
             SCREEN_WELCOME -> WelcomeScreen(
-                onTeamLogin     = { screen = SCREEN_LOGIN },
-                onPersonalLogin = { screen = SCREEN_LOGIN }
+                onTeamLogin     = { screen = if (signedIn) SCREEN_HOME else SCREEN_LOGIN },
+                onPersonalLogin = { screen = if (signedIn) SCREEN_HOME else SCREEN_LOGIN }
             )
             SCREEN_LOGIN -> LoginScreen(store) {
                 if (store.configureTeam(TeamSettings())) screen = SCREEN_HOME
@@ -80,7 +99,7 @@ fun HomePage(onEnterProject: (String) -> Unit) {
                 if (pendingIdea.isNotBlank()) store.addIdea(pendingIdea, "")
                 pendingIdea = ""; screen = SCREEN_HOME; openProject()
             })
-            else -> HomeScreen(tab, { tab = it }, openProject,
+            else -> HomeScreen(tab, { tab = it }, openProject, onEnterExample,
                 onExplore = { text -> pendingIdea = text; screen = SCREEN_GUIDED },
                 onAgent = { onEnterProject(Windows.Assistant) },
                 onSendIdea = { text -> store.addDraft("我", text, store.state.selected); openProject() },
@@ -95,18 +114,47 @@ fun ProjectWorkspaceChrome(
     onReturnHome: () -> Unit,
     onSendIdea: (String) -> Unit,
     onOpenFeishu: () -> Unit,
-    onOpenCanvas: () -> Unit
+    onOpenCanvas: () -> Unit,
+    exampleIndex: Int = -1
 ) {
     DesignStage {
         AdminPill(Modifier.at(243, 86, 150, 62))
         HomeTabs(selected = 1, onSelect = { idx -> if (idx == 0) onReturnHome() }, modifier = Modifier.at(740, 86, 439, 62))
         TeamPill(Modifier.at(1463, 86, 214, 62), onOpenCanvas)
         ChatWorkspaceScreen(onSendIdea = onSendIdea, onOpenFeishu = onOpenFeishu, onOpenCanvas = onOpenCanvas)
+        homeProjects.getOrNull(exampleIndex)?.let { project ->
+            Column(Modifier.at(1200, 225, 440, 450).glass(22, CardFill).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                DText(project.title, 24, bold = true)
+                DText(project.summary, 16)
+                DText("原始 Idea", 16, bold = true)
+                DText(project.idea, 15)
+                DText("待审提案", 16, bold = true)
+                DText(project.proposal, 15)
+                DText("示例决议", 16, bold = true)
+                DText(project.decision, 15)
+                if (exampleIndex == 0) {
+                    val store = workspaceStore()
+                    Caption("路演顺序 · 录入路线 → 双端协作 → 巡检冲突 → 确认决议 → 飞书交付")
+                    if (store.campusDemoNodeCount > 0) {
+                        Caption("当前房间已载入 ${store.campusDemoNodeCount} 个校园导览节点")
+                        WorkspaceAction("打开校园导览画布", onClick = onOpenCanvas)
+                    } else {
+                        val denied = store.lock(TeamAction.CREATE)
+                        if (denied != null) Caption(denied)
+                        WorkspaceAction("载入路演画布", denied = denied) {
+                            store.loadCampusDemo()
+                            if (store.campusDemoNodeCount > 0) onOpenCanvas()
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun HomeScreen(tab: Int, onTab: (Int) -> Unit, openProject: () -> Unit, onExplore: (String) -> Unit, onAgent: () -> Unit,
+private fun HomeScreen(tab: Int, onTab: (Int) -> Unit, openProject: () -> Unit, onEnterExample: (Int) -> Unit, onExplore: (String) -> Unit, onAgent: () -> Unit,
                        onSendIdea: (String) -> Unit, onFeishu: () -> Unit, onCanvas: () -> Unit) {
     AdminPill(Modifier.at(243, 86, 150, 62))
     HomeTabs(tab, onTab, Modifier.at(740, 86, 439, 62))
@@ -121,9 +169,11 @@ private fun HomeScreen(tab: Int, onTab: (Int) -> Unit, openProject: () -> Unit, 
     IdeaBar(Modifier.at(328, 373, 981, 85), onExplore)
     InspiredPill(Modifier.at(1325, 373, 267, 85)) { onExplore("") }
     DText("正在跟进的项目", 24, bold = true, modifier = Modifier.offset(303.dp, 493.dp))
-    DText("当前计划上限 4/12", 16, alpha = 0.62f, modifier = Modifier.offset(303.dp, 526.dp))
+    DText("3 个示例项目", 16, alpha = 0.62f, modifier = Modifier.offset(303.dp, 526.dp))
     NewProjectCard(Modifier.at(302, 563, 112, 171), openProject)
-    homeProjects.forEachIndexed { i, p -> ProjectCard(p, Modifier.at(429 + i * 403, 563, 382, 171), openProject) }
+    homeProjects.forEachIndexed { index, project ->
+        ProjectCard(project, Modifier.at(429 + index * 403, 563, 382, 171)) { onEnterExample(index) }
+    }
     }
     AgentPill(Modifier.at(243, 943, 298, 86), onAgent)
 }
@@ -178,7 +228,7 @@ private fun IdeaBar(modifier: Modifier, onExplore: (String) -> Unit) {
                 singleLine = true, cursorBrush = SolidColor(Color.White),
                 textStyle = TextStyle(color = Color.White, fontSize = 20.sp))
         }
-        DText("DeepSeek V4.1 Flash 1017", 14, alpha = 0.5f, modifier = Modifier.offset(49.dp, 49.dp))
+        DText("ECNU · 本地规则回退", 14, alpha = 0.5f, modifier = Modifier.offset(49.dp, 49.dp))
         Row(Modifier.offset(836.dp, 22.dp).size(123.dp, 42.dp).clip(RoundedCornerShape(21.dp)).background(DarkButton)
             .clickable { onExplore(idea); idea = "" }.testTag("开始探索"),
             verticalAlignment = Alignment.CenterVertically) {
@@ -219,7 +269,7 @@ private fun ProjectCard(project: HomeProject, modifier: Modifier, onEnter: () ->
         DText(project.summary, 12, alpha = 0.62f, maxLines = 2, lineHeight = 1.5f,
             modifier = Modifier.offset(25.dp, 80.dp).width(334.dp))
         Box(Modifier.offset(25.dp, 124.dp)) { AvatarStack(28) }
-        DText(project.presence, 12, bold = true, modifier = Modifier.offset(97.dp, 130.dp))
+        DText("示例项目", 12, bold = true, modifier = Modifier.offset(97.dp, 130.dp))
         Box(Modifier.offset(276.dp, 120.dp).size(96.dp, 39.dp).clip(RoundedCornerShape(10.dp)).background(DarkButton)
             .clickable(onClick = onEnter).testTag("进入项目"), contentAlignment = Alignment.Center) {
             DText("进入项目", 14, bold = true, color = LinkBlue)

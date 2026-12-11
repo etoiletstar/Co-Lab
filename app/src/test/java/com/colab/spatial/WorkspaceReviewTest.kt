@@ -12,6 +12,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WorkspaceReviewTest {
+    @Test fun campusDemoLoadsOnceAndConflictBecomesDeliverableDecision() = runBlocking {
+        val repo = MemoryRepository()
+        val delivered = CompletableDeferred<WorkspaceNode>()
+        val store = WorkspaceStore(repo, scope = this, sendCard = { _, node, _ ->
+            delivered.complete(node)
+            FeishuPushResult(true, "测试回执")
+        })
+        try {
+            store.loadCampusDemo()
+            val count = store.state.nodes.size
+            store.loadCampusDemo()
+            assertEquals(count, store.state.nodes.size)
+            assertEquals(4, store.state.evidence.count { it.id.startsWith("demo-campus-") })
+            store.inspect()
+            val conflict = store.state.proposals.single { candidate ->
+                candidate.kind == ReviewKind.CONFLICT && candidate.diffs.any { it.key == "node:demo-campus-notice" }
+            }
+            assertEquals(2, conflict.diffs.size)
+            store.review(conflict.nodeId, accept = true, rewrite = "以本学期通知为准：体育馆报到。")
+            val decision = store.state.nodes.single { it.id == conflict.nodeId }
+            assertEquals(NodeKind.DECISION, decision.kind)
+            assertTrue(store.state.artifacts.any { it.id == "demo-campus-outline" })
+            store.deliver(decision.id, FeishuSettings())
+            assertEquals(decision, withTimeout(1000) { delivered.await() })
+            yield()
+            assertTrue(store.state.receipts.any { it.status == DeliveryStatus.SYNCED })
+        } finally {
+            coroutineContext.cancelChildren()
+        }
+    }
+
     @Test fun legacySnapshotMigratesWithoutChangingExistingRecords() {
         val legacy = WorkspaceSeed.create()
         val json = JSONObject(WorkspaceCodec.encode(legacy))

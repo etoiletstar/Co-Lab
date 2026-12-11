@@ -22,6 +22,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -168,10 +170,17 @@ internal fun Caption(text: String) {
 
 @Composable
 internal fun EditField(
-    label: String, value: String, limit: Int = 120, secret: Boolean = false, readOnly: Boolean = false, onChange: (String) -> Unit
+    label: String, value: String, limit: Int = 120, secret: Boolean = false, readOnly: Boolean = false,
+    onChange: (String) -> Unit
 ) {
+    val keyboardModifier = Modifier.onPreviewKeyEvent { event ->
+        val key = event.nativeKeyEvent
+        key.action == android.view.KeyEvent.ACTION_DOWN &&
+            key.repeatCount > 0 && key.isPrintingKey && !key.isCtrlPressed && !key.isMetaPressed
+    }
     TextField(value, { onChange(it.take(limit)) }, readOnly = readOnly,
-        modifier = Modifier.fillMaxWidth().testTag(label).semantics { contentDescription = label },
+        modifier = Modifier.fillMaxWidth().then(keyboardModifier)
+            .testTag(label).semantics { contentDescription = label },
         placeholder = { Text(label) }, singleLine = true,
         visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None)
 }
@@ -237,7 +246,22 @@ fun WorkbenchPage() {
                         ToggleableChip(label = { Text("$name · $role") }, isToggleOn = agent == name, onClick = { agent = name })
                     }
                 }
-                Caption("本地规则 Agent · 上下文：${selected?.title ?: "暂无选中节点"}")
+                var keyInput by remember { mutableStateOf("") }
+                Caption(if (store.ecnuConfigured) "已配置 ECNU · 将请求及选中节点发送到 ECNU"
+                    else "本地规则 · 配置 ECNU 后可使用在线模型")
+                EditField("ECNU API Key", keyInput, 512, secret = true) { keyInput = it }
+                ActionRow {
+                    WorkspaceAction("保存密钥", enabled = keyInput.isNotBlank() && !store.ecnuTesting) {
+                        if (store.saveEcnuKey(keyInput)) keyInput = ""
+                    }
+                    if (store.ecnuConfigured) {
+                        WorkspaceAction("测试连接", enabled = !store.ecnuTesting, secondary = true) { store.testEcnu() }
+                        WorkspaceAction("清除密钥", enabled = !store.ecnuTesting, secondary = true) { store.saveEcnuKey("") }
+                    }
+                }
+                if (store.ecnuFeedback.isNotBlank()) DText(store.ecnuFeedback, 14, bold = true)
+                if (store.agentStatus.isNotBlank()) Caption(store.agentStatus)
+                Caption("上下文：${selected?.title ?: "暂无选中节点"}")
             }
             WorkspaceCard {
                 NotesField(if (tab == 0) "录入 Idea" else "给 $agent 留一条委派", input, 4000) {
@@ -245,7 +269,8 @@ fun WorkbenchPage() {
                 }
                 WorkspaceAction(if (tab == 0) "存为草稿" else "委派并生成草稿", enabled = input.isNotBlank(),
                     icon = if (tab == 0) "add.svg" else "ai_stars.svg", denied = createDenied) {
-                    store.addDraft(if (tab == 0) "我" else agent, input, selected)
+                    if (tab == 0) store.addDraft("我", input, selected)
+                    else store.askAgent(agent, input, selected)
                     if (tab == 0) capture = "" else prompt = ""
                 }
             }
@@ -277,6 +302,7 @@ private fun TeamCloudSettings(store: WorkspaceStore) {
     val pending = store.pendingTeamSession
     var loginOpen by rememberSaveable { mutableStateOf(false) }
     var roomOpen by rememberSaveable { mutableStateOf(false) }
+    var copyMessage by remember(settings.roomId, settings.accountName) { mutableStateOf("") }
     var open by rememberSaveable { mutableStateOf(false) }
     var server by rememberSaveable(settings.serverUrl) { mutableStateOf(settings.serverUrl) }
     var room by rememberSaveable(settings.roomId) { mutableStateOf(settings.roomId) }
@@ -293,9 +319,14 @@ private fun TeamCloudSettings(store: WorkspaceStore) {
     ActionRow {
         if (signedIn) {
             WorkspaceAction(if (roomOpen) "收起房间设置" else "切换房间", secondary = true) { roomOpen = !roomOpen }
-            WorkspaceAction("复制房间号", secondary = true) {
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("Co-Lab 房间号", settings.roomId))
+            WorkspaceAction("复制房间号", enabled = settings.roomId.isNotBlank(), secondary = true) {
+                copyMessage = runCatching {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Co-Lab 房间号", settings.roomId))
+                }.fold(
+                    onSuccess = { "房间号已复制到 PICO 剪贴板" },
+                    onFailure = { "复制失败，可选中下方房间号手动复制" }
+                )
             }
             WorkspaceAction("退出登录", secondary = true) {
                 if (store.signOut()) loginOpen = true
@@ -315,7 +346,10 @@ private fun TeamCloudSettings(store: WorkspaceStore) {
         WorkspaceAction("🔄 立即同步", enabled = settings.configured, secondary = true) { store.syncNow() }
     }
     if (signedIn) {
-        Caption("账号 ${settings.accountName} · 房间 ${settings.roomId}")
+        SelectionContainer {
+            Caption("账号 ${settings.accountName} · 房间 ${settings.roomId}")
+        }
+        if (copyMessage.isNotBlank()) Caption(copyMessage)
         if (roomOpen) WorkspaceCard { TeamRoomFields(store, settings.roomId) }
         else if (store.authMessage.isNotBlank()) Caption(store.authMessage)
     } else if (pending != null) WorkspaceCard {
@@ -347,6 +381,7 @@ internal fun TeamLoginFields(store: WorkspaceStore, onLocal: (() -> Unit)? = nul
     var registering by rememberSaveable { mutableStateOf(false) }
     var password by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
     var inviteCode by remember { mutableStateOf("") }
     var submitted by remember { mutableStateOf(false) }
     WorkspaceTabs(listOf("使用已有账号", "注册账号"), if (registering) 1 else 0) { selected ->
@@ -354,19 +389,25 @@ internal fun TeamLoginFields(store: WorkspaceStore, onLocal: (() -> Unit)? = nul
             registering = selected == 1
             password = ""
             confirmation = ""
+            showPassword = false
             inviteCode = ""
             submitted = false
         }
     }
-    EditField("账号", username, 64, readOnly = store.authBusy) { username = it }
-    EditField("密码", password, 128, readOnly = store.authBusy, secret = true) { password = it }
+    EditField("账号", username, 64, readOnly = store.authBusy) { username = it; submitted = false }
+    EditField("密码", password, 128, readOnly = store.authBusy, secret = !showPassword) { password = it; submitted = false }
     val mismatch = registering && confirmation.isNotEmpty() && confirmation != password
     if (registering) {
-        EditField("确认密码", confirmation, 128, readOnly = store.authBusy, secret = true) { confirmation = it }
+        EditField("确认密码", confirmation, 128, readOnly = store.authBusy, secret = !showPassword) { confirmation = it; submitted = false }
         EditField("邀请码（选填）", inviteCode, 64, readOnly = store.authBusy, secret = true) { inviteCode = it }
         Caption(if (mismatch) "两次输入的密码不一致。" else "密码至少 12 位。")
     }
-    if (submitted && store.authMessage.isNotBlank()) Caption(store.authMessage)
+    WorkspaceAction(if (showPassword) "隐藏密码" else "显示密码", secondary = true) {
+        showPassword = !showPassword
+    }
+    if (submitted && store.authMessage.isNotBlank()) {
+        DText(store.authMessage, 16, bold = true)
+    }
     val ready = username.isNotBlank() && password.isNotEmpty() &&
         (!registering || confirmation == password)
     val action = if (registering) "创建账号" else "登录"
@@ -384,7 +425,9 @@ internal fun TeamLoginFields(store: WorkspaceStore, onLocal: (() -> Unit)? = nul
 internal fun TeamRoomFields(store: WorkspaceStore, initialRoom: String) {
     var room by rememberSaveable(initialRoom) { mutableStateOf("") }
     EditField("房间号", room, 64, readOnly = store.authBusy) { room = it }
-    if (initialRoom.isNotBlank()) Caption("当前关联房间：$initialRoom")
+    if (initialRoom.isNotBlank()) {
+        SelectionContainer { Caption("当前关联房间：$initialRoom") }
+    }
     if (store.authMessage.isNotBlank()) Caption(store.authMessage)
     ActionRow {
         WorkspaceAction("创建房间", enabled = !store.authBusy) { store.createRoom() }
@@ -429,6 +472,7 @@ fun CanvasPage(
     val density = LocalDensity.current.density
     val gridColor = Brand.grid
     var adding by rememberSaveable { mutableStateOf(false) }
+    var childParentId by rememberSaveable { mutableStateOf<String?>(null) }
     var editing by rememberSaveable { mutableStateOf(true) }
     var title by rememberSaveable { mutableStateOf("") }
     var body by rememberSaveable { mutableStateOf("") }
@@ -622,18 +666,27 @@ fun CanvasPage(
                             NodeDeleteActions(selected, store) { editing = false }
                             NodeComments(selected, store)
                         }
-                    } else CanvasNodeEditor(selected, store, panel, onClose = { editing = false })
+                    } else CanvasNodeEditor(selected, store, panel, onAddChild = {
+                        childParentId = selected.id
+                        adding = true
+                    }, onClose = { editing = false })
                 }
             }
         }
         if (adding) WorkspaceCard {
+            val parentId = childParentId
+            val parent = state.nodes.firstOrNull { it.id == parentId && !it.pending }
+            if (parentId != null) Caption(parent?.let { "添加子节点 · ${it.title}" } ?: "父节点已不可用")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextField(title, { title = it.take(120) }, modifier = Modifier.weight(1f).testTag("便笺标题"),
                     placeholder = { Text("便笺标题") }, singleLine = true)
                 TextField(body, { body = it.take(12000) }, modifier = Modifier.weight(2f).testTag("便笺正文"),
                     placeholder = { Text("正文（选填）") }, singleLine = true)
-                WorkspaceAction("创建便笺", enabled = title.isNotBlank(), denied = store.lock(TeamAction.CREATE)) {
-                    store.addIdea(title, body)
+                WorkspaceAction(if (parentId == null) "创建便笺" else "创建子节点",
+                    enabled = title.isNotBlank() && (parentId == null || parent != null),
+                    denied = store.lock(TeamAction.CREATE)) {
+                    if (parentId == null) store.addIdea(title, body)
+                    else store.addChildIdea(parentId, title, body)
                     store.locate(store.state.selectedId)
                     title = ""
                     body = ""
@@ -645,10 +698,13 @@ fun CanvasPage(
         }
         if (notice.isNotBlank()) Caption(notice)
         ActionRow(Modifier.glass(24, ChipFill).padding(8.dp)) {
-            WorkspaceAction("新建便笺", icon = "add.svg", denied = store.lock(TeamAction.CREATE)) { adding = !adding }
+            WorkspaceAction("新建便笺", icon = "add.svg", denied = store.lock(TeamAction.CREATE)) {
+                adding = !adding || childParentId != null
+                childParentId = null
+            }
             WorkspaceAction("撤销", store.canUndo, secondary = true, denied = store.lock(TeamAction.UNDO)) { store.undo() }
             WorkspaceAction("固定到 MR 空间", selected != null, secondary = true, denied = store.lock(TeamAction.PIN)) { selected?.let { pinNode(it.id) } }
-            if (!editing) WorkspaceAction("节点详情", selected != null, secondary = true) { editing = true }
+            if (!editing) WorkspaceAction("编辑节点", selected != null, secondary = true) { editing = true }
             SpaceLayout.entries.forEach { layout ->
                 ToggleableChip(label = { Text(layout.label) }, isToggleOn = state.layout == layout,
                     onClick = { if (layoutEnabled && state.layout != layout) onLayout(layout) })
@@ -669,7 +725,10 @@ fun CanvasPage(
 }
 
 @Composable
-private fun CanvasNodeEditor(node: WorkspaceNode, store: WorkspaceStore, modifier: Modifier, onClose: () -> Unit) {
+private fun CanvasNodeEditor(
+    node: WorkspaceNode, store: WorkspaceStore, modifier: Modifier,
+    onAddChild: () -> Unit, onClose: () -> Unit
+) {
     val editDenied = store.lock(TeamAction.EDIT, node)
     var createTask by rememberSaveable { mutableStateOf(false) }
     var taskTitle by rememberSaveable { mutableStateOf("") }
@@ -691,6 +750,8 @@ private fun CanvasNodeEditor(node: WorkspaceNode, store: WorkspaceStore, modifie
             DText(node.title, 20, bold = true)
             DocumentBody(node.body)
         }
+        WorkspaceAction("添加子节点", secondary = true, icon = "add.svg",
+            denied = store.lock(TeamAction.CREATE), onClick = onAddChild)
         if (node.kind == NodeKind.DECISION) {
             WorkspaceAction("由决议创建任务", secondary = true, icon = "task.svg", denied = store.lock(TeamAction.TASK)) { createTask = !createTask }
             if (createTask) {
@@ -854,6 +915,7 @@ fun AssistantPage() {
                     )
                 }
             }
+            if (store.inspectionSummary.isNotBlank()) Caption(store.inspectionSummary)
             WorkspaceAction("⚡ 立即巡检", icon = "ai_stars.svg", denied = inspectDenied) { store.inspect(); tab = 0 }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
