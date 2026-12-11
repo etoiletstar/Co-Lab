@@ -1,0 +1,28 @@
+app:
+  id: "7717718208027066383"
+  name: "Co-Lab Spatial"
+  slogan: "从空间画布到团队决议"
+  description: "【PICO Space Program 参赛作品】Co-Lab Spatial 是一个空间协作工作台。团队可在 PICO 中用画布和 MR 便笺整理想法，与网页端成员同步协作。Agent 巡检提示冲突和漏项，团队确认决议后沉淀到知识库，并推送至飞书。"
+  tags: [ "办公效率" ]
+  category: application
+  icon: assets/icon.jpg
+  landscape: assets/landscape.png
+  detail_images:
+    - assets/detail-1.png
+    - assets/detail-2.png
+    - assets/detail-3.png
+    - assets/detail-4.png
+    - assets/detail-5.png
+  videos: []
+version:
+  name: "0.2.0"
+  notes: "新增校园导览示例、画布子节点编辑和 ECNU 模型接入，完善团队登录与房间号复制。"
+build:
+  repo_url: https://github.com/etoiletstar/Co-Lab
+  repo_visibility: public
+  tech_stack: android_spatial
+  ai_tool: "Codex CLI"
+  ai_model: "ecnu-plus / ecnu-max"
+  features:
+    - mixed_reality
+  teammates: []
