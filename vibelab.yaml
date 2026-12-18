@@ -15,8 +15,8 @@ app:
     - assets/detail-5.png
   videos: []
 version:
-  name: "0.2.0"
-  notes: "新增校园导览示例、画布子节点编辑和 ECNU 模型接入，完善团队登录与房间号复制。"
+  name: "0.3.0"
+  notes: "新增校园导览示例、画布子节点编辑和 ECNU 模型接入，完善团队登录与房间号复制。参赛团队成员均为在读学生，希望参与「优秀 PICO Spatial 空间应用」赛道奖和「最佳创意创作者」跨赛道奖的评选。"
 build:
   repo_url: https://github.com/etoiletstar/Co-Lab
   repo_visibility: public
